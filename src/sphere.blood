@@ -30,6 +30,8 @@ priv fn admit(mut doc: std.json.Doc, mut g: Geometry, bytes: [u8]) fails { Rejec
 priv fn scan(data: [u8], output: str, mode: u8) needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Rejection } {
     let b = builder()
+    let terms = dictionary()
+    let keys: Vec<Vec<u8>> = []
     let doc = std.json.Doc.new()
     let g = empty_geometry()
     let row: u64 = 0
@@ -42,7 +44,12 @@ priv fn scan(data: [u8], output: str, mode: u8) needs { std.sys.Fs, std.sys.Stdi
         try {
             admit(mut doc, mut g, data[at..end])?
             if g.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
-            if output != "" { append(mut b, row, doc.root(), g, mode) }
+            property_keys(mut keys, doc.root())?
+            if output != "" {
+                let id = (row - errors - 1).to_u32()
+                for key in keys { post(mut terms, key, id) }
+                append(mut b, row, doc.root(), g, mode)
+            }
             counts[g.kind.to_u64()] += 1
         } catch {
             Rejection { reason } => {
@@ -54,6 +61,7 @@ priv fn scan(data: [u8], output: str, mode: u8) needs { std.sys.Fs, std.sys.Stdi
     }
     if output != "" {
         if row - errors > 0xffffffff { fail reject("too_many_rows") }
+        write_terms(mut b.terms, terms)
         let segment = assemble(b, row, 0)
         std.sys.Fs.write_atomic(output, segment)?
     }
@@ -84,14 +92,18 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
             walk(seg, true)?
             return
         }
-        if args[0] == "audit" { walk(seg, false)? }
+        if args[0] == "audit" {
+            audit_terms(seg)?
+            walk(seg, false)?
+        }
         else if args[0] != "inspect" { fail reject("usage") }
         let rows = seg.rows
         let records = seg.records
         let geometry = seg.geometry.data.len
         let envelope_bytes = seg.envelopes.data.len
+        let terms = seg.terms.offsets.len / 8 - 1
         let bytes = map.len()
-        std.sys.Stdio.write_out("{\"rows\":$rows,\"records\":$records,\"bytes\":$bytes,\"geometry\":$geometry,\"envelopes\":$envelope_bytes}\n")?
+        std.sys.Stdio.write_out("{\"rows\":$rows,\"records\":$records,\"bytes\":$bytes,\"terms\":$terms,\"geometry\":$geometry,\"envelopes\":$envelope_bytes}\n")?
     }
 }
 

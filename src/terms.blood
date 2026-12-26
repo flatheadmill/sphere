@@ -1,0 +1,192 @@
+namespace sphere
+
+// Length prefixes preserve literal property names containing punctuation.
+priv fn key_part(mut key: std.bytes.Bytes, name: [u8]) {
+    key.push_byte(1)
+    key.push_u64_le(name.len)
+    key.push_bytes(name)
+}
+
+// Retain decimal digits rather than passing integers through binary64.
+// Remove insignificant zeros and write the power of ten separately.
+priv fn decimal(mut out: std.bytes.Bytes, raw: [u8]) fails { Rejection } {
+    let digits = std.bytes.Bytes.new()
+    let negative = raw[0] == '-'
+    let i: u64 = if negative { 1 } else { 0 }
+    let fraction = false
+    let scale10: i64 = 0
+    while i < raw.len && raw[i] != 'e' && raw[i] != 'E' {
+        if raw[i] == '.' {
+            fraction = true
+        } else {
+            if raw[i] != '0' || digits.len() > 0 { digits.push_byte(raw[i]) }
+            if fraction { scale10 -= 1 }
+        }
+        i += 1
+    }
+    if digits.len() == 0 {
+        out.push_byte('0')
+        return
+    }
+    if i < raw.len {
+        i += 1
+        let minus = raw[i] == '-'
+        if minus || raw[i] == '+' { i += 1 }
+        let exp: i64 = 0
+        while i < raw.len {
+            exp = exp * 10 + (raw[i] - '0').to_i64()
+            if exp > 1000000000 { fail reject("number_exponent") }
+            i += 1
+        }
+        scale10 += if minus { -exp } else { exp }
+    }
+    while digits.view_of()[digits.len() - 1] == '0' {
+        digits.truncate(digits.len() - 1)
+        scale10 += 1
+    }
+    if negative { out.push_byte('-') }
+    out.push_bytes(digits)
+    out.push_byte('e')
+    out.push_i64(scale10)
+}
+
+priv fn scalar(mut key: std.bytes.Bytes, value: std.json.DocNode) fails { Rejection } {
+    if value.as_str_bytes() is .Some(s) {
+        key.push_byte(2)
+        key.push_bytes(s)
+    } else if value.is_number() {
+        key.push_byte(3)
+        decimal(mut key, value.raw_bytes())?
+    } else if value.as_bool() is .Some(b) {
+        key.push_byte(if b { 4 } else { 5 })
+    } else if value.is_null() {
+        key.push_byte(6)
+    } else {
+        fail reject("expected_scalar")
+    }
+}
+
+priv struct Dictionary {
+    lists: Map<Vec<u8>, Vec<u32>>
+}
+
+priv fn dictionary() -> Dictionary {
+    Dictionary { lists: Map.new() }
+}
+
+priv fn post(mut d: Dictionary, key: [u8], row: u32) {
+    if d.lists.index_of_slice_opt(key) is .Some(i) {
+        let list = d.lists.values_view()[i].view_of()
+        if list[list.len - 1] != row { d.lists.push_at(i, row) }
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity(key.len)
+        copy.push_bytes(key)
+        d.lists.insert(move copy, [row])
+    }
+}
+
+// Stage a whole record before adding any of its postings. A failure in
+// the last property must not leave postings for the next accepted row.
+priv fn collect(mut keys: Vec<Vec<u8>>, mut path_key: std.bytes.Bytes, n: std.json.DocNode)
+    fails { Rejection } {
+    let start = path_key.len()
+    if n.is_object() {
+        let it = n.fields()
+        while it.next(n) is .Some(field) {
+            key_part(mut path_key, field.key())
+            collect(mut keys, mut path_key, field.value)?
+            path_key.truncate(start)
+        }
+    } else if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(item) { collect(mut keys, mut path_key, item)? }
+    } else {
+        scalar(mut path_key, n)?
+        let copy: Vec<u8> = Vec.with_capacity(path_key.len())
+        copy.push_bytes(path_key)
+        keys.push(move copy)
+        path_key.truncate(start)
+    }
+}
+
+priv fn property_keys(mut keys: Vec<Vec<u8>>, root: std.json.DocNode) fails { Rejection } {
+    keys.clear()
+    let .Some(props) = root.get("properties") else { fail reject("missing_properties") }
+    if props.is_object() {
+        let path_key = std.bytes.Bytes.new()
+        collect(mut keys, mut path_key, props)?
+    }
+}
+
+priv fn write_terms(mut t: Column, d: Dictionary) {
+    let keys = d.lists.keys_view()
+    let values = d.lists.values_view()
+    let order: Vec<u64> = Vec.with_capacity(keys.len)
+    for i in 0..keys.len { order.push(i) }
+    order.sort_unstable_by { i, j => std.bytes.cmp(keys[i], keys[j]) }
+    for i in order {
+        t.data.push_u64_le(keys[i].len())
+        t.data.push_bytes(keys[i])
+        for row in values[i] { t.data.push_u32_le(row) }
+        finish(mut t)
+    }
+}
+
+priv fn term_key(record_data: [u8]) -> [u8] from { record_data } fails { Rejection } {
+    if record_data.len < 13 { fail reject("short_term") }
+    let n = word(record_data, 0)
+    if n == 0 || n > record_data.len - 12 || (record_data.len - 8 - n) % 4 != 0 {
+        fail reject("term_size")
+    }
+    record_data[8..8 + n]
+}
+
+priv fn find_term(terms: Table, key: [u8]) -> [u8] from { terms } fails { Rejection } {
+    let lo: u64 = 0
+    let hi = terms.offsets.len / 8 - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = item(terms, mid)?
+        let name = term_key(row)?
+        match std.bytes.cmp(name, key) {
+            .Equal => return row[8 + name.len..row.len]
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    terms.data[0..0]
+}
+
+priv fn audit_terms(seg: Segment) fails { Rejection } {
+    for i in 0..(seg.terms.offsets.len / 8 - 1) {
+        let record_data = item(seg.terms, i)?
+        let key = term_key(record_data)?
+        if i > 0 && std.bytes.cmp(term_key(item(seg.terms, i - 1)?)?, key) != .Less {
+            fail reject("term_order")
+        }
+        let at = 8 + key.len
+        let next: u64 = 0
+        while at < record_data.len {
+            let row = std.bytes.load_u32_le(record_data, at).to_u64()
+            if row >= seg.rows || row < next { fail reject("term_row") }
+            next = row + 1
+            at += 4
+        }
+    }
+}
+
+test "numeric equality retains significant digits and distinguishes types" {
+    let d = dictionary()
+    let keys: Vec<Vec<u8>> = []
+    let doc = std.json.Doc.parse(r#"{"properties":{"a.b":[3.308e3,3308.0,3308,"3308",true,9007199254740992,9007199254740993],"a":{"b":3308}}}"#)?
+    property_keys(mut keys, doc.root())?
+    for key in keys { post(mut d, key, 7) }
+    assert d.lists.len() == 6
+    let t = column()
+    write_terms(mut t, d)
+    let view_terms = table(6, t.offsets, t.data)?
+    for key in keys {
+        let hits = find_term(view_terms, key)?
+        assert hits.len == 4 && std.bytes.load_u32_le(hits, 0) == 7
+    }
+}
