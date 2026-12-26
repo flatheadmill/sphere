@@ -36,7 +36,10 @@ def launch(args, **extra):
     p = subprocess.Popen([work / "sphere", *args], cwd=work,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, env=dict(os.environ, **extra))
-    p.stdin.write(b"[2,3]" if args[-1] == "delete" else request)
+    if args[-1] == "join":
+        p.stdin.write(b'{"left":{"path":["key"],"eq":1},"relation":"intersects"}')
+    else:
+        p.stdin.write(b"[2,3]" if args[-1] == "delete" else request)
     p.stdin.close()
     return p
 
@@ -198,4 +201,17 @@ with tempfile.TemporaryDirectory() as tmp:
         if phase == "opening":
             assert finish(gc)["unreferenced"]
         check([1, 4], 2)
+    # Both sides of a join come from the same pinned generation.
+    directory = "join-reader"
+    source = work / "input"
+    source.write_bytes(source.read_bytes().replace(b'"properties":null', b'"properties":{"key":1}'))
+    seed()
+    with paused("mapped", "db", directory, "join") as reader:
+        db(*delete)
+        db(*merge)
+        assert db("gc", "apply")["unreferenced"]
+    original = finish(reader)
+    assert original["generation"] == 2 and original["total"] == 6
+    current = db("join")
+    assert current["generation"] == 4 and current["total"] == 1
     print("recovery checks passed")
