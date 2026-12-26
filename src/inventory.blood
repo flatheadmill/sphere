@@ -212,8 +212,12 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, aud
             word(seg.ordinals, 8 * (seg.rows - 1)) > e.end {
             fail reject("wrong_segment")
         }
-        if e.deleted != 0 { fail reject("unsupported_mask") }
-        maps.push(std.ReadMap.empty())
+        if e.deleted != 0 {
+            maps.push(map_file(filename(dir, inv.directory, e.mask.key), e.mask.bytes)?)
+            validate_mask(e, maps.view_of()[maps.len() - 1].view_of())?
+        } else {
+            maps.push(std.ReadMap.empty())
+        }
     }
 }
 
@@ -267,7 +271,9 @@ priv fn mutate(dir: str, args: Vec<str>)
     let maps: Vec<std.ReadMap> = Vec.new()
     defer close_maps(move maps)
     inventory_maps(dir, inv, mut maps, false)?
-    if args[2] == "add" {
+    if args[2] == "delete" && args.len() == 3 {
+        delete_rows(dir, mut inv, maps.view_of())?
+    } else if args[2] == "add" {
         add_input(dir, mut inv, args)?
     } else if args[2] == "gc" && (args.len() == 3 || (args.len() == 4 && args[3] == "apply")) {
         collect_files(dir, inv, args.len() == 4)?
@@ -280,7 +286,7 @@ priv fn database(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
     fails { Rejection, std.sys.IoError, std.os.Errno } {
     if args.len() < 3 { fail reject("usage") }
     let dir = args[1].clone()
-    if args[2] == "gc" || args[2] == "add" {
+    if args[2] == "gc" || args[2] == "add" || args[2] == "delete" {
         mutate(dir, args)?
         return
     }

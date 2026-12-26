@@ -9,7 +9,8 @@ priv fn member(maps: [std.ReadMap], i: u64) -> Segment from { maps } fails { Rej
 }
 
 priv fn mask_for(maps: [std.ReadMap], i: u64) -> [u8] from { maps } {
-    maps[2 * i + 1].view_of()
+    let data = maps[2 * i + 1].view_of()
+    if data.len == 0 { data } else { data[32..data.len] }
 }
 
 priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode, compare: bool)

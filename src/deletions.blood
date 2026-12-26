@@ -1,0 +1,116 @@
+namespace sphere
+
+priv fn validate_mask(e: Entry, data: [u8]) fails { Rejection } {
+    let words = (e.rows + 63) / 64
+    if data.len != 32 + 8 * words || word(data, 8) != e.file.key ||
+        word(data, 16) != e.rows || word(data, 24) != e.deleted ||
+        std.bytes.cmp(data[0..8], "SPHDEL01") != .Equal ||
+        std.hash.xxh64(data, 0) != e.mask.stamp {
+        fail reject("wrong_mask")
+    }
+    let count: u64 = 0
+    for i in 0..words { count += word(data, 32 + i * 8).popcount() }
+    if count != e.deleted || (e.rows % 64 != 0 && word(data, data.len - 8) >> (e.rows % 64) != 0) {
+        fail reject("mask_count")
+    }
+}
+
+@derive(Copy)
+priv struct Address {
+    index: u64
+    row: u64
+}
+
+// A previously rejected or compacted ordinal leaves a hole. Repeating
+// a deletion in such a hole has no effect.
+priv fn address(inv: Inventory, maps: [std.ReadMap], target: std.json.DocNode)
+    -> Option<Address> fails { Rejection } {
+    if target.is_object() {
+        let .Some(k) = target.get("segment") else { fail reject("address") }
+        let .Some(r) = target.get("row") else { fail reject("address") }
+        let .Some(key) = k.as_u64() else { fail reject("address") }
+        let .Some(row) = r.as_u64() else { fail reject("address") }
+        if target.len() != 2 { fail reject("address") }
+        for i in 0..inv.entries.len() {
+            if inv.entries[i].file.key == key {
+                if row >= inv.entries[i].rows { fail reject("row_range") }
+                return .Some(Address { index: i, row })
+            }
+        }
+        fail reject("retired_segment")
+    }
+    let .Some(n) = target.as_u64() else { fail reject("ordinal") }
+    if n == 0 || n > inv.records { fail reject("ordinal") }
+    let lo: u64 = 0
+    let hi = inv.entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if inv.entries[mid].end < n { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == inv.entries.len() || inv.entries[lo].base >= n { return .None }
+    let seg = member(maps, lo)?
+    let row = lower_ordinal(seg.ordinals, n)
+    if row == seg.rows || word(seg.ordinals, 8 * row) != n { return .None }
+    .Some(Address { index: lo, row })
+}
+
+priv fn lower_ordinal(data: [u8], n: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = data.len / 8
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if word(data, 8 * mid) < n { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn deletion_file(dir: str, mut inv: Inventory, index: u64, old: [u8], additions: Bits)
+    needs { std.sys.Fs, Events } fails { std.sys.IoError, Rejection } {
+    let count: u64 = 0
+    for i in 0..additions.words.len() {
+        let prior = if old.len == 0 { 0u64 } else { word(old, 8 * i) }
+        count += (additions.words[i] | prior).popcount()
+    }
+    let previous = inv.entries[index].deleted
+    if count == previous { return }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("SPHDEL01")
+    buf.push_u64_le(inv.entries[index].file.key)
+    buf.push_u64_le(additions.size)
+    buf.push_u64_le(count)
+    for i in 0..additions.words.len() {
+        let prior = if old.len == 0 { 0u64 } else { word(old, 8 * i) }
+        buf.push_u64_le(additions.words[i] | prior)
+    }
+    let key = reserve_name(dir, mut inv)?
+    write_new(filename(dir, inv.directory, key), buf)?
+    inv.entries[index].mask = Artifact { key, bytes: buf.len(), stamp: std.hash.xxh64(buf, 0) }
+    inv.entries[index].deleted = count
+    inv.live -= count - previous
+}
+
+priv fn delete_rows(dir: str, mut inv: Inventory, maps: [std.ReadMap])
+    needs { std.sys.Fs, std.sys.Stdio, Events } fails { std.sys.IoError, Rejection } {
+    let bytes = std.sys.Stdio.read_all_bytes(16777216)?
+    let doc = std.json.Doc.new()
+    parse(mut doc, bytes)?
+    let root = doc.root()
+    if !root.is_array() { fail reject("delete_list") }
+    // Resolve the complete request under the writer lock before
+    // creating any files. A stale address invalidates the whole list.
+    let sets: Vec<Bits> = []
+    for e in inv.entries { sets.push(bits(e.rows)) }
+    let it = root.elems()
+    while it.next(root) is .Some(target) {
+        if address(inv, maps, target)? is .Some(a) { mark(mut sets[a.index], a.row)? }
+    }
+    let before = inv.live
+    for i in 0..sets.len() {
+        deletion_file(dir, mut inv, i, mask_for(maps, i), sets[i])?
+    }
+    let deleted = before - inv.live
+    if deleted > 0 { publish(dir, mut inv)? }
+    let generation = inv.generation
+    let live = inv.live
+    std.sys.Stdio.write_out("{\"generation\":$generation,\"deleted\":$deleted,\"live\":$live}\n")?
+}
