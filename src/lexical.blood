@@ -1,0 +1,109 @@
+namespace sphere
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TextConfig {
+    analyzer: str
+    policy: str
+    paths: Vec<Vec<str>>
+}
+
+priv fn check_config(c: TextConfig) fails { Rejection } {
+    if c.analyzer != "unicode18-v1" || std.text.unicode_version() != "18.0.0" {
+        fail reject("analyzer")
+    }
+    if c.policy != "osa-v1" { fail reject("text_policy") }
+    if c.paths.len() == 0 || c.paths.len() > 0xffffffff { fail reject("text_paths") }
+    let seen: Map<str, bool> = Map.new()
+    for path in c.paths {
+        let key = std.json.encode(path)
+        if path.len() == 0 || seen.contains(key) { fail reject("text_path") }
+        seen.insert(move key, true)
+    }
+}
+
+priv fn read_config(raw: [u8]) -> TextConfig fails { Rejection } {
+    let doc = std.json.Doc.new()
+    parse(mut doc, raw)?
+    unique_keys(doc.root())?
+    let config: TextConfig = std.json.decode_bytes(raw) catch {
+        std.json.Bad { .. } => fail reject("text_config")
+    }
+    check_config(config)?
+    move config
+}
+
+priv fn declaration(config: Option<TextConfig>) -> str {
+    if config is .Some(c) { return std.json.encode(c) }
+    ""
+}
+
+// A run can grow or shrink in UTF-8 when folded. Check both lengths.
+// Count query runs before removing repetitions.
+priv fn analyze(mut tokens: Vec<Vec<u8>>, text: str, query: bool) fails { Rejection } {
+    tokens.clear()
+    let token: Vec<u8> = []
+    let bytes: u64 = 0
+    let at: u64 = 0
+    while at < text.len {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        if std.text.is_alphanumeric(d.c) {
+            bytes += d.len
+            let _ = token.push_scalar(std.text.fold_char(d.c))
+            if bytes > 255 || token.len() > 255 { fail reject("token_size") }
+        } else if bytes > 0 {
+            tokens.push(move token)
+            if query && tokens.len() > 32 { fail reject("query_tokens") }
+            token = []
+            bytes = 0
+        }
+    }
+    if bytes > 0 { tokens.push(move token) }
+    if query && (tokens.len() == 0 || tokens.len() > 32) { fail reject("query_tokens") }
+}
+
+// Arrays do not advance the path. Each string at its end is a
+// separate value, including strings in nested arrays.
+priv fn strings(mut values: Vec<str>, n: std.json.DocNode, path: [str]) {
+    if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(child) { strings(mut values, child, path) }
+    } else if path.len > 0 {
+        if n.get(path[0]) is .Some(child) { strings(mut values, child, path[1..path.len]) }
+    } else if n.as_str() is .Some(s) {
+        values.push(move s)
+    }
+}
+
+priv fn text_keys(mut keys: Vec<Vec<u8>>, root: std.json.DocNode, c: TextConfig)
+    fails { Rejection } {
+    keys.clear()
+    let .Some(props) = root.get("properties") else { fail reject("missing_properties") }
+    let values: Vec<str> = []
+    let tokens: Vec<Vec<u8>> = []
+    for i in 0..c.paths.len() {
+        values.clear()
+        strings(mut values, props, c.paths[i].view_of())
+        for value in values {
+            analyze(mut tokens, value, false)?
+            for token in tokens {
+                let key: Vec<u8> = Vec.with_capacity(4 + token.len())
+                key.push_u32_be(i.to_u32())
+                key.push_bytes(token)
+                keys.push(move key)
+            }
+        }
+    }
+}
+
+test "text paths preserve separate values and simple case folds" {
+    let c = read_config(r#"{"paths":[["x","a.b"]],"analyzer":"unicode18-v1","policy":"osa-v1"}"#)?
+    let doc = std.json.Doc.parse(r#"{"properties":{"x":[{"a.b":["A\u00cd",["B-c",2]]},{"a.b":false}]}}"#)?
+    let keys: Vec<Vec<u8>> = []
+    text_keys(mut keys, doc.root(), c)?
+    assert keys.len() == 3
+    assert std.bytes.cmp(keys[0], [0u8,0,0,0,97,195,173]) == .Equal
+    assert std.bytes.cmp(keys[1], "\x00\x00\x00\x00b") == .Equal
+    assert std.bytes.cmp(keys[2], "\x00\x00\x00\x00c") == .Equal
+}
