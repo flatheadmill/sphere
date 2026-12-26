@@ -4,7 +4,8 @@ Sphere indexes GeoJSON Text Sequences in immutable geographic segments.
 Its coordinates describe a unit sphere. A search intersects a closed spherical
 cap with the indexed features and can require equality at a property path.
 A directory can also index words on selected property paths. A join finds
-intersecting features selected from the same directory.
+features in the same directory that intersect or lie within a given
+distance of each other.
 
 ## Build
 
@@ -20,6 +21,7 @@ python3 tests/segment.py ./sphere
 python3 tests/lifecycle.py ./sphere
 python3 tests/join.py ./sphere
 python3 tests/lexical.py ./sphere
+python3 tests/proximity.py ./sphere
 python3 tests/recovery.py blood
 ```
 
@@ -116,12 +118,33 @@ segment and for the old files on disk. Use smaller runs to limit memory.
 The old addresses expire when their segment is replaced. Collection lists
 unreferenced files by key. Only `gc apply` removes them.
 
+### Distance and text declarations
+
+Every directory supports angular distances. To use lengths as well,
+declare the radius of the sphere in metres when creating the directory.
+There is no default radius. For example:
+
+```sh
+cat > settings.json <<'EOF'
+{
+  "distance": {"radius_metres": 6371000},
+  "text": {"analyzer":"unicode18-v1","policy":"osa-v1","paths":[["name"]]}
+}
+EOF
+./sphere init regions settings.json
+./sphere db regions add input.geojsonseq import1
+```
+
+Either member may be omitted. The radius must be positive and finite.
+It assigns a scale to the unit sphere, not an ellipsoid. The directory
+and each segment retain the declaration. Changing it requires a rebuild.
+The original text declaration without an enclosing `text` member is
+also accepted.
+
 ### Text membership
 
 To index words, give `init` a JSON file listing the property paths to
-analyze. The directory retains this declaration. Changing it requires
-rebuilding the directory. Existing directories without a declaration
-continue to support exact properties alone.
+analyze. Without a text declaration, property conditions use equality.
 
 ```sh
 echo '{"analyzer":"unicode18-v1","policy":"osa-v1","paths":[["name"],["label"]]}' > text.json
@@ -203,8 +226,39 @@ a single point counts. Both sides read the same generation of the directory.
 EOF
 ```
 
+To find parks no more than 200 feet from a river, use a directory with
+a declared radius. A park on the river counts.
+
+```sh
+./sphere db regions join <<'EOF'
+{
+  "relation": "within",
+  "distance": {"value": 200, "unit": "ft"},
+  "left":  {"path": ["leisure"], "eq": "park"},
+  "right": {"path": ["waterway"], "eq": "river"}
+}
+EOF
+```
+
+`within` measures the shortest separation of the two closed geometries,
+including the interiors of arcs and the boundaries of holes. A distance
+of zero gives the same pairs as `intersects`. An angle of pi or more
+includes every eligible pair. Only `within` takes a `distance`.
+
+Use a finite nonnegative value in radians (`rad`) or degrees (`deg`).
+With a declared radius, metres (`m`), kilometres (`km`) and international
+feet (`ft`) are also available. Even zero in these units requires a
+radius. Degrees are multiplied by pi/180. Kilometres are multiplied
+by 1000 and feet by 0.3048 before dividing metres by the radius.
+Conversion must not overflow or turn a positive length or angle into zero.
+
+Equality counts. The comparison uses the computed binary64 angle and
+the converted threshold in radians, without a tolerance. A separation
+computed from projected coordinates may differ in the last bits from
+the angle suggested by the input degrees.
+
 Supply an object or an array of objects. Each request needs `relation` and
-`left`. Each condition uses the same `path` and scalar `eq` as a query.
+`left`. Each side accepts an exact property condition, text or both.
 A row never matches itself. Distinct rows may have the same `id`.
 
 * With both conditions, each pair has a `left` and a `right` match in the
@@ -236,8 +290,17 @@ are `candidates`, then `live_candidates` after deletions, then `eligible`
 after property filtering. These counts include repeated visits.
 
 Compare `probe_decodes` with `distinct_probes` to see how often a feature
-had to be decoded again. A saved box can reject a pair without a decode
-(`bounds_hits`). The `comparisons` count covers exact intersection tests.
+had to be decoded again. A saved box for intersection or a saved cap for
+positive distance can reject a pair without a decode (`bounds_hits`).
+The `comparisons` count covers pairs that pass the cheap bounds.
+`edge_pairs` counts arc pairs tested for intersection. Of the `vertex_pairs`
+and `vertex_arcs` visited for distance, chord bounds leave `point_angles`
+to measure and `wedge_tests` to locate perpendicular feet. Only feet inside
+the arc require measuring `interior_angles`.
+
+`left_ns` and `right_ns` time the two selectors. `ranges_ns` times cell
+traversal, `intersection_ns` the intersection predicate and `distance_ns`
+the additional distance work. These do not include all the work of a join.
 The `matches` counter in `stats` counts successful tests, not distinct rows.
 Row searches may stop testing a row once it has a partner. Use `total` for
 the size of the requested result. The time `ns` includes selection, search
