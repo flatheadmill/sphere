@@ -46,3 +46,11 @@ test "distinguish a member inside a hole from overlapping material" {
     assert area("[[$shell,[[0,0],[1,2],[2,1],[0,0]]]]") == "ring_contact"
     assert area("[[$shell,[[7,2],[7,4],[9,2],[7,2]]]]") == "ring_crossing"
 }
+
+test "a local maximum belongs to the boundary despite the half open ray" {
+    let a = V { x: 0.0, y: 1.0, z: 1.0 }
+    let points: Vec<V> = [a, V { x: -1.0, y: 0.0, z: 1.0 }, V { x: 1.0, y: 0.0, z: 1.0 }]
+    let r = Ring { start: 0, end: 3, shell: true }
+    assert locate(points, r, a) == 0
+    assert verdict(r#"{"type":"LineString","coordinates":[[0,0],[1,0],[0,0]]}"#) == "ok"
+}

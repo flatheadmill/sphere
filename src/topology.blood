@@ -32,6 +32,7 @@ priv fn locate(points: Vec<V>, r: Ring, p: V) -> i32 {
         let b = points[following(r, i)]
         let u = dy(a, p)
         let v = dy(b, p)
+        if u == 0.0 && dx(a, p) == 0.0 { return 0 }
         if (u > 0.0) != (v > 0.0) {
             let d = side(a, b, p)
             if d == 0.0 { return 0 }

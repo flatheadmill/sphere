@@ -122,6 +122,10 @@ priv fn determinant(a: V, b: V, c: V) -> f64 {
 }
 
 // A translation keeps the error proportional to the two chord lengths.
+// A triple product and the sum of six terms have fewer than ten
+// roundings per term, including the two differences. The absolute
+// sum is at most sqrt(6) times the product of the three norms. For
+// unit a, 1e-14 leaves more than twice this first order error.
 // Use the original vectors if rounding could change the sign.
 priv fn side(a: V, b: V, c: V) -> f64 {
     let u = sub(b, a)

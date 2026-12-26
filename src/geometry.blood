@@ -53,7 +53,7 @@ priv fn path(mut g: Geometry, n: std.json.DocNode, shell: bool) fails { Rejectio
         let v = pair(node)?
         let i = g.vertices.len()
         if i > start && equal(g.vertices[i - 1].p, v.p) { fail reject("zero_edge") }
-        if i >= start + 2 && equal(g.vertices[i - 2].p, v.p) { fail reject("spike") }
+        if ring && i >= start + 2 && equal(g.vertices[i - 2].p, v.p) { fail reject("spike") }
         g.vertices.push(v)
     }
     if ring {
