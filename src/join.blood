@@ -9,30 +9,36 @@ priv struct Plan {
     limit: u64
 }
 
-priv fn join_key(n: std.json.DocNode) -> std.bytes.Bytes fails { Rejection } {
-    let .Some(path) = n.get("path") else { fail reject("path") }
-    if n.len() != 2 { fail reject("condition") }
-    let key = std.bytes.Bytes.new()
-    condition(mut key, n, path)?
-    move key
+priv struct Side {
+    rows: Vec<Bits>
+    text: Option<TextStats>
 }
 
-priv fn plan_join(n: std.json.DocNode) -> (Plan, std.bytes.Bytes, std.bytes.Bytes) fails { Rejection } {
+priv fn join_side(inv: Inventory, maps: [std.ReadMap], n: std.json.DocNode)
+    -> Side fails { Rejection } {
+    let key = std.bytes.Bytes.new()
+    let fields: u64 = 0
+    if n.get("path") is .Some(path) {
+        condition(mut key, n, path)?
+        fields += 2
+    }
+    if n.get("text") is .Some(text) {
+        if n.len() != fields + 1 { fail reject("condition") }
+        let selected = select_text(inv, maps, text, key, .None, false)?
+        return Side { rows: move selected.rows, text: .Some(move selected.stats) }
+    }
+    if fields == 0 || n.len() != fields { fail reject("condition") }
+    let rows: Vec<Bits> = []
+    for i in 0..inv.entries.len() { rows.push(filter_rows(member(maps, i)?, key)?) }
+    Side { rows: move rows, text: .None }
+}
+
+priv fn plan_join(n: std.json.DocNode) -> Plan fails { Rejection } {
     unique_keys(n)?
     let .Some(relation) = n.get("relation") else { fail reject("relation") }
     if relation.as_str() != .Some("intersects") { fail reject("relation") }
-    let .Some(lhs) = n.get("left") else { fail reject("left") }
-    let left = join_key(lhs)?
-    let right = std.bytes.Bytes.new()
-    let fields: u64 = 2
-    let self_join = true
-    if n.get("right") is .Some(rhs) {
-        right = join_key(rhs)?
-        fields += 1
-        self_join = false
-    } else {
-        right.push_bytes(left)
-    }
+    let self_join = n.get("right") is .None
+    let fields: u64 = if self_join { 2 } else { 3 }
     let drive_right = false
     if n.get("drive") is .Some(side) {
         if side.as_str() == .Some("right") { drive_right = true }
@@ -54,8 +60,7 @@ priv fn plan_join(n: std.json.DocNode) -> (Plan, std.bytes.Bytes, std.bytes.Byte
         fields += 1
     }
     if n.len() != fields { fail reject("join_member") }
-    let plan = Plan { self_join, drive_right, pairs, return_driver: drive_right == return_right, limit }
-    if drive_right { (plan, move right, move left) } else { (plan, move left, move right) }
+    Plan { self_join, drive_right, pairs, return_driver: drive_right == return_right, limit }
 }
 
 priv struct JoinSegment {
@@ -110,6 +115,8 @@ priv struct JoinResult {
     best: std.BinaryHeap<Pair>
     rows: Vec<Bits>
     seen: Vec<Bits>
+    left_text: Option<TextStats>
+    right_text: Option<TextStats>
 }
 
 priv fn apply_mask(mut set_bits: Bits, mask: [u8]) -> u64 {
@@ -367,7 +374,16 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
             }
         }
     }
-    out.push_str("]}\n")
+    out.push_byte(']')
+    if result.left_text is .Some(left) {
+        out.push_str(",\"left_text\":")
+        out.push_str(std.json.encode(left))
+    }
+    if result.right_text is .Some(right) {
+        out.push_str(",\"right_text\":")
+        out.push_str(std.json.encode(right))
+    }
+    out.push_str("}\n")
     std.sys.Stdio.write_out(out)?
 }
 
@@ -405,18 +421,27 @@ priv fn eligible_postings(seg: Segment, probes: Bits, count: u64, mut sparse: st
 
 priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode)
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
-    let (plan, drivers, probes) = plan_join(request)?
+    let plan = plan_join(request)?
+    let .Some(lhs) = request.get("left") else { fail reject("left") }
     let started = std.perf.now_ns()
+    // A partner is not a condition on this side. Resolve both sides
+    // in request order before choosing the driving direction.
+    let l = join_side(inv, maps, lhs)?
+    let r = Side { rows: [], text: .None }
+    if request.get("right") is .Some(rhs) { r = join_side(inv, maps, rhs)? }
     let parts: Vec<JoinSegment> = []
     let result = JoinResult {
-        stats: std.Default.default(), total: 0, best: std.BinaryHeap.new(), rows: [], seen: []
+        stats: std.Default.default(), total: 0, best: std.BinaryHeap.new(), rows: [], seen: [],
+        left_text: move l.text, right_text: move r.text
     }
     for i in 0..inv.entries.len() {
         let seg = member(maps, i)?
         if seg.scheme != ANCHOR || seg.cells.len / 12 != seg.rows { fail reject("join_postings") }
         let mask = mask_for(maps, i)
-        let left = filter_rows(seg, drivers)?
-        let right = filter_rows(seg, probes)?
+        let left = std.mem.replace(mut l.rows[i], bits(0))
+        let right = if plan.self_join { Bits { words: left.words.clone(), size: left.size } }
+            else { std.mem.replace(mut r.rows[i], bits(0)) }
+        if plan.drive_right { std.mem.swap(mut left, mut right) }
         result.stats.driver_rows += apply_mask(mut left, mask)
         let probe_count = apply_mask(mut right, mask)
         result.stats.probe_rows += probe_count
