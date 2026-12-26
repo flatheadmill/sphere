@@ -17,36 +17,134 @@ priv fn selection(inv: Inventory, args: Vec<str>) -> (u64, u64) fails { Rejectio
     (start, end)
 }
 
-priv fn merged(maps: [std.ReadMap], start: u64, end: u64, records: u64)
-    -> std.bytes.Bytes fails { Rejection } {
-    let b = builder()
-    let terms = dictionary()
-    let cells: Vec<Posting> = []
-    let keys: Vec<Vec<u8>> = []
-    let doc = std.json.Doc.new()
-    let g = empty_geometry()
-    for i in start..end {
+priv struct Translation {
+    base: u64
+    rows: u64
+    before: Vec<u64>
+}
+
+// Count deletions before each word. One more count within the word
+// gives the number of deleted rows before any particular posting.
+priv fn translation(base: u64, rows: u64, mask: [u8]) -> Translation {
+    let before: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..(mask.len / 8) {
+        before.push(n)
+        n += word(mask, i * 8).popcount()
+    }
+    Translation { base, rows, before: move before }
+}
+
+priv fn translate(t: Translation, mask: [u8], row: u64) -> Option<u32> fails { Rejection } {
+    if row >= t.rows { fail reject("posting_row") }
+    let id = t.base + row
+    if mask.len > 0 {
+        let bits = word(mask, row / 64 * 8)
+        let bit = 1u64 << (row % 64)
+        if (bits & bit) != 0 { return .None }
+        id -= t.before[row / 64] + (bits & (bit - 1)).popcount()
+    }
+    .Some(id.to_u32())
+}
+
+// The input index breaks ties. All surviving rows in one input
+// precede every row in the next, even when the keys agree.
+@derive(Copy, Eq, Ord)
+priv struct Head<T> {
+    key: T
+    index: u64
+    at: u64
+    end: u64
+}
+
+priv fn merge_cells(mut out: std.bytes.Bytes, maps: [std.ReadMap], tables: Vec<Translation>)
+    fails { Rejection } {
+    let heap: std.BinaryHeap<std.Reverse<Head<u64>>> = std.BinaryHeap.new()
+    for i in 0..tables.len() {
         let seg = member(maps, i)?
-        let mask = mask_for(maps, i)
-        for row in 0..seg.rows {
-            if masked(mask, row) { continue }
-            let id = (b.ordinals.len() / 8).to_u32()
-            let geo = item(seg.geometry, row)?
-            let env = item(seg.envelopes, row)?
-            b.ordinals.push_u64_le(word(seg.ordinals, 8 * row))
-            b.geometry.data.push_bytes(geo)
-            finish(mut b.geometry)
-            b.envelopes.data.push_bytes(env)
-            finish(mut b.envelopes)
-            decode_geometry(mut g, geo, false)?
-            post_geometry(mut cells, g, id, ANCHOR)
-            read_envelope(mut doc, env)?
-            property_keys(mut keys, doc.root())?
-            for key in keys { post(mut terms, key, id) }
+        if seg.cells.len == 0 { continue }
+        let head = Head { key: word(seg.cells, 0), index: i, at: seg.cells_at, end: seg.cells_at + seg.cells.len }
+        heap.push(std.Reverse.new(head))
+    }
+    while heap.pop() is .Some(top) {
+        let head = top.value
+        let i = head.index
+        let data = maps[2 * i].view_of()
+        let row = std.bytes.load_u32_le(data, head.at + 8).to_u64()
+        if translate(tables[i], mask_for(maps, i), row)? is .Some(id) {
+            out.push_u64_le(head.key)
+            out.push_u32_le(id)
+        }
+        head.at += 12
+        if head.at < head.end {
+            head.key = word(data, head.at)
+            heap.push(std.Reverse.new(head))
         }
     }
-    write_terms(mut b.terms, terms)
-    write_cells(mut b.cells, mut cells)
+}
+
+priv fn next_term(mut heap: std.BinaryHeap<std.Reverse<Head<Vec<u8>>>>,
+    terms: Table, index: u64, at: u64) fails { Rejection } {
+    let end = terms.offsets.len / 8 - 1
+    if at == end { return }
+    let key = term_key(item(terms, at)?)?
+    let copy: Vec<u8> = Vec.with_capacity(key.len)
+    copy.push_bytes(key)
+    let head = Head { key: move copy, index, at, end }
+    heap.push(std.Reverse.new(move head))
+}
+
+priv fn merge_terms(mut out: Column, maps: [std.ReadMap], tables: Vec<Translation>)
+    fails { Rejection } {
+    let heap: std.BinaryHeap<std.Reverse<Head<Vec<u8>>>> = std.BinaryHeap.new()
+    for i in 0..tables.len() { next_term(mut heap, member(maps, i)?.terms, i, 0)? }
+    let started = false
+    while heap.pop() is .Some(top) {
+        let i = top.value.index
+        let terms = member(maps, i)?.terms
+        let data = item(terms, top.value.at)?
+        let key = term_key(data)?
+        let at = 8 + key.len
+        while at < data.len {
+            let row = std.bytes.load_u32_le(data, at).to_u64()
+            if translate(tables[i], mask_for(maps, i), row)? is .Some(id) {
+                // Omit a key if every occurrence was deleted.
+                if !started {
+                    out.data.push_u64_le(key.len)
+                    out.data.push_bytes(key)
+                    started = true
+                }
+                out.data.push_u32_le(id)
+            }
+            at += 4
+        }
+        next_term(mut heap, terms, i, top.value.at + 1)?
+        if heap.peek_view() is .Some(next) {
+            if std.bytes.cmp(next.value.key, key) == .Equal { continue }
+        }
+        if started { finish(mut out) }
+        started = false
+    }
+}
+
+priv fn merged(maps: [std.ReadMap], records: u64) -> std.bytes.Bytes fails { Rejection } {
+    let b = builder()
+    let tables: Vec<Translation> = []
+    for i in 0..(maps.len / 2) {
+        let seg = member(maps, i)?
+        let mask = mask_for(maps, i)
+        tables.push(translation(b.ordinals.len() / 8, seg.rows, mask))
+        for row in 0..seg.rows {
+            if masked(mask, row) { continue }
+            b.ordinals.push_u64_le(word(seg.ordinals, 8 * row))
+            b.geometry.data.push_bytes(item(seg.geometry, row)?)
+            finish(mut b.geometry)
+            b.envelopes.data.push_bytes(item(seg.envelopes, row)?)
+            finish(mut b.envelopes)
+        }
+    }
+    merge_cells(mut b.cells, maps, tables)?
+    merge_terms(mut b.terms, maps, tables)?
     assemble(b, records, ANCHOR)
 }
 
@@ -62,7 +160,7 @@ priv fn merge_segments(dir: str, mut inv: Inventory, maps: [std.ReadMap], args: 
         if rows != 0 {
             let base = if start == 0 { 0u64 } else { inv.entries[start].base }
             let records = if end == inv.entries.len() { inv.records } else { inv.entries[end - 1].end }
-            let data = merged(maps, start, end, records)?
+            let data = merged(maps[2 * start..2 * end], records)?
             let entry = store_segment(dir, mut inv, data, base)?
             if entry.rows != rows { fail reject("merge_count") }
             inv.entries[start] = move entry
@@ -78,4 +176,21 @@ priv fn merge_segments(dir: str, mut inv: Inventory, maps: [std.ReadMap], args: 
     let generation = inv.generation
     let count = inv.entries.len()
     std.sys.Stdio.write_out("{\"generation\":$generation,\"segments\":$count,\"rows\":$rows,\"changed\":$changed}\n")?
+}
+
+test "a posting moves by the number of preceding deletions" {
+    let mask = std.bytes.Bytes.new()
+    mask.push_u64_le(1 | (1u64 << 63))
+    mask.push_u64_le(1)
+    mask.push_u64_le(2)
+    let t = translation(9, 131, mask)
+    let next: u32 = 9
+    for row in 0..131 {
+        if row == 0 || row == 63 || row == 64 || row == 129 {
+            assert translate(t, mask, row)? is .None
+        } else {
+            assert translate(t, mask, row)? == .Some(next)
+            next += 1
+        }
+    }
 }

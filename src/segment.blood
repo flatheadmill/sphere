@@ -91,6 +91,7 @@ priv struct Segment {
     geometry: Table
     envelopes: Table
     cells: [u8]
+    cells_at: u64
     terms: Table
 }
 
@@ -127,9 +128,11 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
     if rows > 0xffffffff || rows > records || scheme > 2 { fail reject("segment_counts") }
     let sections: [[u8]; 8] = [data[0..0]; 8]
     let at = HEADER
+    let cells_at: u64 = 0
     for i in 0..8 {
         let len = word(data, 64 + 8 * i)
         if len > data.len - at { fail reject("section_size") }
+        if i == 5 { cells_at = at }
         sections[i] = data[at..at + len]
         if audit && word(data, 128 + i * 8) != std.hash.xxh64(sections[i], 0) {
             fail reject("section_checksum")
@@ -145,7 +148,7 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
         rows, records, scheme, ordinals: sections[0],
         geometry: table(rows, sections[1], sections[3])?,
         envelopes: table(rows, sections[2], sections[4])?,
-        cells: sections[5],
+        cells: sections[5], cells_at,
         terms: table(terms, sections[6], sections[7])?
     }
 }
