@@ -155,13 +155,18 @@ with tempfile.TemporaryDirectory() as tmp:
 
     directory = "uncertain"
     init()
+    with (work / "input").open("ab") as f:
+        f.write(b"\x1e?\n")
     with paused("after_rename", "db", directory, *add) as p:
         (work / "FAIL_SYNC").touch()
     assert b"publication_uncertain" in finish(p, ok=False)
     db(*add, ok=False)
     db("gc", "apply", ok=False)
     (work / "FAIL_SYNC").unlink()
-    assert db(*add)["records"] == 4
+    retry = launch(("db", directory, *add))
+    assert retry.wait(timeout=10) == 0
+    assert json.load(retry.stdout)["records"] == 5
+    assert json.load(retry.stderr) == {"ordinal": 5, "reason": "invalid_json"}
     assert db("inspect")["generation"] == 2
     (work / "SHORT_WRITE").touch()
     db(*delete, ok=False)

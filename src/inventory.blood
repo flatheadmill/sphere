@@ -169,7 +169,10 @@ priv fn validate(inv: Inventory) fails { Rejection } {
             fail reject("inventory_receipt")
         }
         tokens.insert(r.token.clone(), true)
-        register(mut seen, r.log.key, inv.serial)?
+        if r.rejected > 0 { register(mut seen, r.log.key, inv.serial)? }
+        else if r.log.key != 0 || r.log.bytes != 0 || r.log.stamp != 0 {
+            fail reject("inventory_log")
+        }
         high += r.records
     }
     if high != inv.records { fail reject("inventory_records") }
@@ -222,6 +225,7 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, aud
     needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
     Events.phase("opening")?
     for r in inv.receipts {
+        if r.rejected == 0 { continue }
         let log = map_file(filename(dir, inv.directory, r.log.key), r.log.bytes)?
         defer std.ReadMap.close(move log)?
         validate_log(r.log, log.view_of(), audit)?
@@ -258,7 +262,9 @@ priv fn snapshot(dir: str, mut maps: Vec<std.ReadMap>, audit: bool) -> Inventory
 priv fn collect_files(dir: str, inv: Inventory, apply: bool)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let keep: Map<u64, bool> = Map.new()
-    for r in inv.receipts { keep.insert(r.log.key, true) }
+    for r in inv.receipts {
+        if r.rejected > 0 { keep.insert(r.log.key, true) }
+    }
     for e in inv.entries {
         keep.insert(e.file.key, true)
         if e.deleted > 0 { keep.insert(e.mask.key, true) }

@@ -74,21 +74,30 @@ priv fn store_segment(dir: str, mut inv: Inventory, data: [u8], base: u64) -> En
     Entry { file, mask: absent(), base, end: seg.records, rows: seg.rows, deleted: 0 }
 }
 
+priv fn log_fd(log: Option<std.os.Fd>) -> view std.os.Fd from { log } fails { Rejection } {
+    match log {
+        .Some(fd) => fd
+        .None => fail reject("missing_log")
+    }
+}
+
+priv fn close_log(move log: Option<std.os.Fd>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match move log {
+        .Some(fd) => std.sys.Fs.close(move fd)?
+        .None => ()
+    }
+}
+
 // The rejection log is a separate immutable file. It can be much
 // larger than the inventory if an entire stream is rejected.
 priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
     needs { std.sys.Fs, std.sys.Stdio, Events } fails { Rejection, std.sys.IoError } {
-    let key = reserve_name(dir, mut inv)?
-    let fd = std.sys.Fs.open(filename(dir, inv.directory, key), .CreateNew)?
-    defer std.sys.Fs.close(move fd)?
+    let log: Option<std.os.Fd> = .None
+    defer close_log(move log)?
+    let key: u64 = 0
+    let len: u64 = 0
     let h = std.hash.Xxh64.new(0)
     let source = std.hash.Xxh64.new(0)
-    let header = std.bytes.Bytes.new()
-    header.push_str("SPHREJ01")
-    header.push_u64_le(key)
-    std.sys.Fs.write_all(fd, header)?
-    h.update(header)
-    let len = header.len()
     let at: u64 = 0
     while at < data.len {
         let base = inv.records
@@ -104,6 +113,20 @@ priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
         r.lines += b.counts[2]
         r.areas += b.counts[3]
         if b.errors.len() > 0 {
+            if log is .None {
+                key = reserve_name(dir, mut inv)?
+                let fd = std.sys.Fs.open(filename(dir, inv.directory, key), .CreateNew)?
+                close_log(std.mem.replace(mut log, .Some(move fd)))?
+            }
+            let fd = log_fd(log)?
+            if len == 0 {
+                let header = std.bytes.Bytes.new()
+                header.push_str("SPHREJ01")
+                header.push_u64_le(key)
+                std.sys.Fs.write_all(fd, header)?
+                h.update(header)
+                len = header.len()
+            }
             std.sys.Fs.write_all(fd, b.errors)?
             h.update(b.errors)
             len += b.errors.len()
@@ -114,6 +137,8 @@ priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
         }
     }
     r.digest = source.finish()
+    if r.rejected == 0 { return }
+    let fd = log_fd(log)?
     let stamp = h.finish()
     let trailer = std.bytes.Bytes.new()
     trailer.push_u64_le(stamp)
@@ -134,11 +159,13 @@ priv fn validate_log(log: Artifact, buf: [u8], audit: bool) fails { Rejection } 
 
 priv fn report_add(dir: str, db: u64, r: Receipt)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, Rejection } {
-    let log = map_file(filename(dir, db, r.log.key), r.log.bytes)?
-    defer std.ReadMap.close(move log)?
-    let buf = log.view_of()
-    validate_log(r.log, buf, true)?
-    if buf.len > 24 { std.sys.Stdio.write_err_bytes(buf[16..buf.len - 8])? }
+    if r.rejected > 0 {
+        let log = map_file(filename(dir, db, r.log.key), r.log.bytes)?
+        defer std.ReadMap.close(move log)?
+        let buf = log.view_of()
+        validate_log(r.log, buf, true)?
+        if buf.len > 24 { std.sys.Stdio.write_err_bytes(buf[16..buf.len - 8])? }
+    }
     std.sys.Stdio.write_out(std.json.encode(r))?
     std.sys.Stdio.write_out("\n")?
 }

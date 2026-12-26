@@ -56,7 +56,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not db("merge")["changed"]
     empty = Path(tmp) / "empty"
     empty.touch()
-    assert db("add", empty, "empty")["records"] == 0
+    clean = db("add", empty, "empty")
+    assert clean["records"] == clean["log"]["key"] == 0
+    assert db("add", empty, "empty") == clean
     bad = b"\x1e?\n"
     data = point(1) + point(2) + bad + b"".join(map(point, range(3, 8)))
     source.write_bytes(data)
@@ -197,6 +199,14 @@ with tempfile.TemporaryDirectory() as tmp:
     db("merge")
     assert db("inspect")["entries"][0]["end"] == 4
     assert db("add", source, "holes-again", 1)["base"] == 4
+    logs = [artifact(r["log"]) for r in db("inspect")["receipts"]]
+    x, y = [p.read_bytes() for p in logs]
+    assert len(x) == len(y)
+    logs[0].write_bytes(y)
+    logs[1].write_bytes(x)
+    reject("inspect")
+    logs[0].write_bytes(x)
+    logs[1].write_bytes(y)
     check([1, 3, 5, 7])
 
     # A prefix and a multibyte suffix must compare in byte order in
@@ -204,7 +214,9 @@ with tempfile.TemporaryDirectory() as tmp:
     values = ["a", "ab", "a\u00ff", "a\u0080", "\u03bb", "a", "ab", "a\u0080"]
     source.write_bytes(b"".join(point(1).replace(b'"which": 1',
                              b'"which": ' + json.dumps(v).encode()) for v in values))
-    db("add", source, "strings", 2)
+    before = set(directory.iterdir())
+    assert db("add", source, "strings", 2)["log"]["key"] == 0
+    assert len(set(directory.iterdir()) - before) == 4
     db("merge")
     db("audit")
     for v in set(values):
