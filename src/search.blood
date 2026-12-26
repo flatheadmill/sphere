@@ -176,7 +176,7 @@ priv fn query(seg: Segment, request: std.json.DocNode, compare: bool)
     let started = std.perf.now_ns()
     let spatial = candidates(seg, q)?
     let keep = if key.len() == 0 { bits(0) } else { filter_rows(seg, key)? }
-    let hits = bits(seg.rows)
+    let hits = bits(if compare { seg.rows } else { 0 })
     let total: u64 = 0
     let tested: u64 = 0
     let count: u64 = 0
@@ -195,7 +195,7 @@ priv fn query(seg: Segment, request: std.json.DocNode, compare: bool)
             decode_geometry(mut g, item(seg.geometry, row)?, false)?
             positions += g.vertices.len()
             if matches(q, g) {
-                mark(mut hits, row)?
+                if compare { mark(mut hits, row)? }
                 if total < limit {
                     if total != 0 { out.push_byte(',') }
                     out.push_u64(word(seg.ordinals, 8 * row))
