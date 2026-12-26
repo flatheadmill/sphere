@@ -96,25 +96,52 @@ priv fn store_segment(dir: str, mut inv: Inventory, data: [u8], base: u64) -> En
     Entry { file, mask: absent(), base, end: seg.records, rows: seg.rows, deleted: 0 }
 }
 
-// Frame the prefix just as build_batch does. Even an initial record
-// missing its separator counts as one rejected record.
-priv fn source_prefix(data: [u8], c: Checkpoint) -> std.hash.Xxh64 fails { Rejection } {
+// Use a bounded buffer for the checksum pass. Touching every page
+// of the input mapping before building the first batch is expensive.
+priv fn hash_input(fd: std.os.Fd, start: u64, end: u64, mut h: std.hash.Xxh64, frame: bool)
+    -> u64 needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
+    let block: u64 = 4 * 1024 * 1024
+    let buf = std.bytes.Bytes.with_capacity(if end - start < block { end - start } else { block })
+    let at = start
+    // The first record counts even if its leading separator is missing.
+    let rows: u64 = if frame && end > 0 { 1 } else { 0 }
+    while at < end {
+        buf.clear()
+        let n = if end - at < block { end - at } else { block }
+        if std.sys.Fs.read_at(fd, at, n, mut buf)? != n { fail reject("source_changed") }
+        h.update(buf)
+        if frame {
+            let pos: u64 = if at == 0 { 1 } else { 0 }
+            while pos < n {
+                pos = std.bytes.find_byte(buf, pos, n, 30)
+                if pos == n { break }
+                rows += 1
+                pos += 1
+            }
+        }
+        at += n
+    }
+    rows
+}
+
+priv fn input_digest(fd: std.os.Fd, len: u64) -> u64
+    needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
+    let all = std.hash.Xxh64.new(0)
+    let _ = hash_input(fd, 0, len, mut all, false)?
+    all.finish()
+}
+
+priv fn source_prefix(fd: std.os.Fd, data: [u8], c: Checkpoint) -> std.hash.Xxh64
+    needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
     if c.offset != 0 && c.offset < data.len && data[c.offset] != 30 {
         fail reject("checkpoint_boundary")
     }
     let h = std.hash.Xxh64.new(0)
-    let at: u64 = 0
-    let rows: u64 = 0
-    while at < c.offset {
-        let end = std.bytes.find_byte(data, at + 1, c.offset, 30)
-        h.update(data[at..end])
-        rows += 1
-        at = end
-    }
+    let rows = hash_input(fd, 0, c.offset, mut h, true)?
     if rows != c.receipt.records || h.finish() != c.prefix { fail reject("checkpoint_prefix") }
     // Continue a copy so the batch writer still has the prefix hash.
     let all = h
-    all.update(data[c.offset..data.len])
+    let _ = hash_input(fd, c.offset, data.len, mut all, false)?
     if all.finish() != c.receipt.digest { fail reject("token_conflict") }
     h
 }
@@ -259,12 +286,15 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>, move pending: Op
     let budget = if args.len() == 7 { positive(args[6])? } else { 67108864 }
     if batch > 0xffffffff { fail reject("batch_limit") }
     if pending is .Some(p) && p.receipt.token != args[4] { fail reject("add_active") }
-    let input = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[3]))?
+    let fd = std.sys.Fs.open(args[3], .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = std.sys.Fs.mmap_ro_fd(fd)?
     defer std.ReadMap.close(move input)?
     let data = input.view_of()
     for r in inv.receipts {
         if r.token == args[4] {
-            if r.bytes != data.len || r.digest != std.hash.xxh64(data, 0) || r.batch != batch || r.budget != budget {
+            if r.bytes != data.len || r.batch != batch || r.budget != budget ||
+                r.digest != input_digest(fd, data.len)? {
                 fail reject("token_conflict")
             }
             report_add(dir, inv.directory, r)?
@@ -279,7 +309,7 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>, move pending: Op
             if p.receipt.bytes != data.len || p.receipt.batch != batch || p.receipt.budget != budget {
                 fail reject("token_conflict")
             }
-            source = source_prefix(data, p)?
+            source = source_prefix(fd, data, p)?
             check_staged(dir, inv, p)?
             log = resume_log(dir, p)?
             inv.serial = p.serial
@@ -287,8 +317,9 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>, move pending: Op
         }
         .None => {
             let r = Receipt {
-                token: args[4].clone(), bytes: data.len, digest: std.hash.xxh64(data, 0), batch, budget,
-                base: inv.records, records: 0, points: 0, lines: 0, areas: 0, rejected: 0, log: absent()
+                token: args[4].clone(), bytes: data.len, digest: input_digest(fd, data.len)?,
+                batch, budget, base: inv.records, records: 0,
+                points: 0, lines: 0, areas: 0, rejected: 0, log: absent()
             }
             let start = Checkpoint {
                 directory: inv.directory, generation: inv.generation, serial: inv.serial,

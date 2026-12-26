@@ -370,6 +370,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert db(*staged)["records"] == 0
     check([1], 1)
 
+    # The second record begins at the first byte of a checksum block.
+    directory = "block-limit"
+    old = start()
+    source.write_bytes(b"x" * (4 * 1024 * 1024) + point * 3)
+    assert interrupt("batch_saved", *staged)["records"] == 2
+    assert db(*staged)["records"] == 4
+    check([1, 3, 4, 5], 4)
+
     directory = "byte-limit"
     old = start()
     source.write_bytes(point * 3)

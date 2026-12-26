@@ -334,6 +334,8 @@ priv fn mutate(dir: str, args: Vec<str>)
     inventory_maps(dir, inv, mut maps, false)?
     let pending = active_add(dir, inv)?
     if args[2] == "add" {
+        // The old segments need not stay mapped while building new ones.
+        close_maps(std.mem.replace(mut maps, Vec.new()))
         add_input(dir, mut inv, args, move pending)?
     } else if args[2] == "abort" {
         if args.len() != 4 { fail reject("usage") }

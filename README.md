@@ -559,8 +559,9 @@ The response gives the published generation and an `active` object, or
 null if no add is pending. The object gives the token, batch limits,
 input length in bytes, byte offset of the next record, records processed,
 rejections and segment count. Progress includes only completed batches.
-The first checkpoint has offset zero. The final offset can equal the input
-length before publication. Status does not wait for the writer lock.
+Until the initial input checksum finishes there is no checkpoint for a new
+add. The first checkpoint has offset zero. The final offset can equal the
+input length before publication. Status does not wait for the writer lock.
 
 Run the original command again to resume:
 
@@ -568,8 +569,9 @@ Run the original command again to resume:
 ./sphere db places add input.geojsonseq import1 50000 67108864
 ```
 
-A new add checksums the whole input before building segments. A retry
-also reads the whole input, including the unprocessed suffix. It checks
+A new add checksums the whole input in 4 MiB blocks before building
+segments from the mapped file. A retry also reads the whole input,
+including the unprocessed suffix. It checks
 the record boundaries and checksum of the completed prefix without
 indexing it again. It checks the staged segments as on an ordinary open,
 verifies the rejection log through the saved length and discards any
