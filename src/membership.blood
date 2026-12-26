@@ -23,6 +23,7 @@ priv struct TextPlan {
 
 priv fn text_plan(inv: Inventory, n: std.json.DocNode) -> TextPlan fails { Rejection } {
     let .Some(c) = inv.text else { fail reject("text_unconfigured") }
+    require_analyzer()?
     let req: TextRequest = std.json.decode_bytes(n.raw_bytes()) catch {
         std.json.Bad { .. } => fail reject("text_request")
     }
@@ -53,6 +54,7 @@ priv struct TextStats {
     expansions: u64
     postings: u64
     candidates: u64
+    geometry_decodes: u64
     strings: u64
     comparisons: u64
     verified: u64
@@ -186,6 +188,7 @@ priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
         if flags[row].to_u64() != plan.required || (key.len != 0 && !has(exact, row)) { continue }
         if window is .Some(q) {
             if !has(spatial, row) { continue }
+            work.stats.geometry_decodes += 1
             decode_geometry(mut g, item(seg.geometry, row)?, false)?
             if !matches(q, g) { continue }
         }

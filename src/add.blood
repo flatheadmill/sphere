@@ -195,6 +195,7 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>)
             return
         }
     }
+    if inv.text is .Some(_) { require_analyzer()? }
     let r = Receipt {
         token: args[4].clone(), bytes: data.len, digest: 0, batch, budget, base: inv.records,
         records: 0, points: 0, lines: 0, areas: 0, rejected: 0, log: absent()

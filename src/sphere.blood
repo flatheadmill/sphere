@@ -47,6 +47,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
         let config: Option<TextConfig> = .None
         if args.len() == 3 {
             let data = std.sys.Fs.read(args[2])?
+            require_analyzer()?
             config = .Some(read_config(data)?)
         }
         initialize(args[1], move config)?

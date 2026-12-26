@@ -1,6 +1,7 @@
 """Run with python3 tests/lexical.py PATH_TO_SPHERE."""
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -108,7 +109,8 @@ with tempfile.TemporaryDirectory() as work:
         check(text("interstate highway", edits="exact"), [2], 2)
         check(text("interstate highway", max_candidates=2), [2], 2)
         db("query", request=text("interstate highway", max_candidates=1), error="text_candidates")
-        check(dict(text("interstate highway", max_candidates=1), center=[0, 0], radians=0.001), [], 1)
+        nearby = dict(text("interstate highway", max_candidates=1), center=[0, 0], radians=0.001)
+        assert check(nearby, [], 1)["text"]["geometry_decodes"] >= 1
         check(dict(text("park", max_candidates=2), path=["kind"], eq="green"), [3, 4])
         check(dict(text("park park"), limit=0), [3, 4, 5, 22], 4, 2)
         check(text("park parks", max_expansions=2), [3, 4, 5, 22], 4, 2)
@@ -154,7 +156,7 @@ with tempfile.TemporaryDirectory() as work:
             result = db("join", request=join)
             assert result["total"] == 1 and "right_text" not in result
             assert db("join", request=dict(join, right=text("park")))["total"] == 2
-            for a,b in [(text("park", max_candidates=3), text("absent")),
+            for a, b in [(text("park", max_candidates=3), text("absent")),
                         (text("absent"), text("park", max_candidates=3))]:
                 db("join", request=dict(join, left=a, right=b), error="text_candidates")
     merged = artifact().read_bytes()
@@ -190,4 +192,42 @@ with tempfile.TemporaryDirectory() as work:
            error="text_expansions")
         db("query", request=text("park", max_expansions=2, max_candidates=1),
            error="text_candidates")
+
+    assert load("shared", [record(s) for s in ("park", "park", "parks")], 1) == 0
+    db("delete", request=[1])
+    check(text("park", edits="exact", max_expansions=1), [2], 1, 1)
+    db("merge")
+    check(text("park", edits="exact", max_expansions=1), [2], 1, 1)
+
+    # The lexical data follows the first ten padded sections. Damage
+    # a key while leaving its record and posting bounds in the file.
+    path = artifact()
+    data = path.read_bytes()
+    lengths = struct.unpack_from("<10Q", data, 64)
+    start = 248 + sum((n + 7) // 8 * 8 for n in lengths)
+    assert data[start+12:start+16] == b"park"
+    path.write_bytes(data[:start] + struct.pack("<Q", 4) + data[start+8:])
+    db("query", request=text("park"), error="text_key")
+    path.write_bytes(data[:start+12] + b"\xff" + data[start+13:])
+    db("query", request=text("park"), error="term_utf8")
+    db("audit", error="section_checksum")
+
+    # Every flag bit is required. The last row matches all the postings
+    # but supplies its words in different strings.
+    words = [f"word{i}" for i in range(32)]
+    full = " ".join(words)
+    rows = [record(full), record(" ".join(words[:-1])), record(words)]
+    assert load("width", rows, 2) == 0
+    check(text(full, edits="exact"), [1], 2, 32)
+    db("query", request=text(full + " extra"), error="query_tokens")
+
+    # U+023A folds to a three-byte letter. U+212A folds to ASCII.
+    rows = [record("\u023a"*85), record("\u212a"*85), record("\U00010400"),
+            record("same", name="other"), record("other", name="same")]
+    assert load("unicode", rows, 2) == 0
+    check(text("\u2c65"*85, edits="exact"), [1])
+    check(text("k"*85, edits="exact"), [2])
+    check(text("\U00010428", edits="exact"), [3])
+    check(text("same"), [4])
+    check(text("same", path=["name"]), [5])
     print("lexical membership, bounds, joins and native rebuild checks passed")

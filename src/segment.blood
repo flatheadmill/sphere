@@ -224,6 +224,7 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
     let lexical: u64 = 0
     let postings: u64 = 0
     if !dump && seg.config.len > 0 {
+        require_analyzer()?
         config = .Some(read_config(seg.config)?)
         lexical = audit_terms(seg.lexical, seg.rows)?
     }

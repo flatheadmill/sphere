@@ -8,10 +8,14 @@ priv struct TextConfig {
     paths: Vec<Vec<str>>
 }
 
+// Opening a directory or merging its tables requires no analysis.
+// Only operations that turn strings into words need these tables.
+priv fn require_analyzer() fails { Rejection } {
+    if std.text.unicode_version() != "18.0.0" { fail reject("unicode_version") }
+}
+
 priv fn check_config(c: TextConfig) fails { Rejection } {
-    if c.analyzer != "unicode18-v1" || std.text.unicode_version() != "18.0.0" {
-        fail reject("analyzer")
-    }
+    if c.analyzer != "unicode18-v1" { fail reject("analyzer") }
     if c.policy != "osa-v1" { fail reject("text_policy") }
     if c.paths.len() == 0 || c.paths.len() > 0xffffffff { fail reject("text_paths") }
     let seen: Map<str, bool> = Map.new()
@@ -51,6 +55,7 @@ priv fn same_declaration(stored: [u8], expected: str) -> bool {
 // Count query runs before removing repetitions.
 priv fn analyze(mut tokens: Vec<Vec<u8>>, text: str, query: bool) fails { Rejection } {
     tokens.clear()
+    let limit: u64 = 32
     let token: Vec<u8> = []
     let bytes: u64 = 0
     let at: u64 = 0
@@ -63,13 +68,13 @@ priv fn analyze(mut tokens: Vec<Vec<u8>>, text: str, query: bool) fails { Reject
             if bytes > 255 || token.len() > 255 { fail reject("token_size") }
         } else if bytes > 0 {
             tokens.push(move token)
-            if query && tokens.len() > 32 { fail reject("query_tokens") }
+            if query && tokens.len() > limit { fail reject("query_tokens") }
             token = []
             bytes = 0
         }
     }
     if bytes > 0 { tokens.push(move token) }
-    if query && (tokens.len() == 0 || tokens.len() > 32) { fail reject("query_tokens") }
+    if query && (tokens.len() == 0 || tokens.len() > limit) { fail reject("query_tokens") }
 }
 
 // Arrays do not advance the path. Each string at its end is a
@@ -126,6 +131,7 @@ test "declaration comparison preserves path order but not JSON spelling" {
 }
 
 test "Unicode 18 distinguishes a combining acute from an alphabetic vowel sign" {
+    require_analyzer()?
     let doc = std.json.Doc.parse(r#""A\u0301B \u0915\u093e \u03c2 \u023a""#)?
     let input = doc.root().as_str() ?? ""
     let tokens: Vec<Vec<u8>> = []
