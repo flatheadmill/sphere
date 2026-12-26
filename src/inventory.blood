@@ -119,16 +119,29 @@ priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
     Events.phase("published")?
 }
 
-priv fn initialize(dir: str) needs { std.sys.Fs, Events, std.sys.Stdio }
+priv fn initialize(path: str) needs { std.sys.Fs, Events, std.sys.Stdio }
     fails { Rejection, std.sys.IoError } {
-    std.sys.Fs.create_dir(dir)?
-    settle("$dir/..")?
+    let dir = path.clone()
+    while dir.ends_with("/") { dir = std.text.strip_suffix(dir, "/") ?? "" }
+    if dir.is_empty() || std.sys.Fs.exists(dir)? { fail reject("directory_exists") }
+    // Never expose a directory without a root. A competing initializer
+    // cannot rename over the nonempty directory once it is published.
     let (_, nonce) = std.sys.Fs.temp_seed(dir)
+    let stage = "$dir.init.$nonce"
+    std.sys.Fs.create_dir(stage)?
+    let writer = std.sys.Fs.lock_path("$stage/writer")?
+    std.sys.Fs.Lock.release(move writer)
+    let readers = std.sys.Fs.lock_path("$stage/readers")?
+    std.sys.Fs.Lock.release(move readers)
     let inv = Inventory {
         directory: nonce, generation: 0, serial: 0, records: 0,
         live: 0, entries: [], receipts: []
     }
-    publish(dir, mut inv)?
+    publish(stage, mut inv)?
+    Events.phase("before_init")?
+    std.sys.Fs.rename(stage, dir)?
+    Events.phase("after_init")?
+    settle("$dir/..") catch { std.sys.IoError { .. } => fail reject("publication_uncertain") }
     describe(inv)?
 }
 
