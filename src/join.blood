@@ -10,30 +10,6 @@ priv struct Plan {
     distance: Threshold
 }
 
-priv struct Side {
-    rows: Vec<Bits>
-    text: Option<TextStats>
-}
-
-priv fn join_side(inv: Inventory, maps: [std.ReadMap], n: std.json.DocNode)
-    -> Side fails { Rejection } {
-    let key = std.bytes.Bytes.new()
-    let fields: u64 = 0
-    if n.get("path") is .Some(path) {
-        condition(mut key, n, path, numeric_fields(inv.numeric)?)?
-        fields += 2
-    }
-    if n.get("text") is .Some(text) {
-        if n.len() != fields + 1 { fail reject("condition") }
-        let selected = select_text(inv, maps, text, key, .None, false)?
-        return Side { rows: move selected.rows, text: .Some(move selected.stats) }
-    }
-    if fields == 0 || n.len() != fields { fail reject("condition") }
-    let rows: Vec<Bits> = []
-    for i in 0..inv.entries.len() { rows.push(filter_rows(member(maps, i)?, key)?) }
-    Side { rows: move rows, text: .None }
-}
-
 priv fn plan_join(n: std.json.DocNode, model: Option<DistanceModel>) -> Plan fails { Rejection } {
     unique_keys(n)?
     let .Some(relation) = n.get("relation") else { fail reject("relation") }
@@ -133,6 +109,8 @@ priv struct JoinResult {
     seen: Vec<Bits>
     left_text: Option<TextStats>
     right_text: Option<TextStats>
+    left_range: Option<RangeStats>
+    right_range: Option<RangeStats>
 }
 
 priv fn apply_mask(mut set_bits: Bits, mask: [u8]) -> u64 {
@@ -427,6 +405,14 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
         out.push_str(",\"right_text\":")
         out.push_str(std.json.encode(right))
     }
+    if result.left_range is .Some(r) {
+        out.push_str(",\"left_range\":")
+        out.push_str(std.json.encode(r))
+    }
+    if result.right_range is .Some(r) {
+        out.push_str(",\"right_range\":")
+        out.push_str(std.json.encode(r))
+    }
     out.push_str("}\n")
     std.sys.Stdio.write_out(out)?
 }
@@ -467,18 +453,25 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
     let plan = plan_join(request, inv.distance)?
     let .Some(lhs) = request.get("left") else { fail reject("left") }
+    let fields = numeric_fields(inv.numeric)?
+    let left_plan = selector(inv, lhs, fields, false)?
+    let right_plan: Option<Selector> = .None
+    if request.get("right") is .Some(rhs) {
+        right_plan = .Some(selector(inv, rhs, fields, false)?)
+    }
     let started = std.perf.now_ns()
     // A partner is not a condition on this side. Resolve both sides
     // in request order before choosing the driving direction.
-    let l = join_side(inv, maps, lhs)?
+    let l = select_rows(inv, maps, left_plan, false)?
     let selected_left = std.perf.now_ns()
-    let r = Side { rows: [], text: .None }
-    if request.get("right") is .Some(rhs) { r = join_side(inv, maps, rhs)? }
+    let r = Selection { rows: [], text: .None, range: .None }
+    if right_plan is .Some(p) { r = select_rows(inv, maps, p, false)? }
     let selected_right = std.perf.now_ns()
     let parts: Vec<JoinSegment> = []
     let result = JoinResult {
         stats: std.Default.default(), total: 0, best: std.BinaryHeap.new(), rows: [], seen: [],
-        left_text: move l.text, right_text: move r.text
+        left_text: move l.text, right_text: move r.text,
+        left_range: l.range, right_range: r.range
     }
     result.stats.left_ns = selected_left - started
     if !plan.self_join { result.stats.right_ns = selected_right - selected_left }
