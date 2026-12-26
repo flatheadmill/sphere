@@ -127,8 +127,32 @@ priv fn merge_terms(mut out: Column, maps: [std.ReadMap], tables: Vec<Translatio
     }
 }
 
-priv fn merged(maps: [std.ReadMap], records: u64) -> std.bytes.Bytes fails { Rejection } {
+// Reserve the two large payloads once. An input with a mask may
+// have lost its largest feature, so count only the surviving bytes.
+priv fn reserve_payloads(mut b: Builder, maps: [std.ReadMap]) fails { Rejection } {
+    let geometry: u64 = 0
+    let envelopes: u64 = 0
+    for i in 0..(maps.len / 2) {
+        let seg = member(maps, i)?
+        let mask = mask_for(maps, i)
+        if mask.len == 0 {
+            geometry += seg.geometry.data.len
+            envelopes += seg.envelopes.data.len
+        } else {
+            for row in 0..seg.rows {
+                if masked(mask, row) { continue }
+                geometry += item(seg.geometry, row)?.len
+                envelopes += item(seg.envelopes, row)?.len
+            }
+        }
+    }
+    b.geometry.data.reserve(geometry)
+    b.envelopes.data.reserve(envelopes)
+}
+
+priv fn merged(maps: [std.ReadMap]) -> Builder fails { Rejection } {
     let b = builder()
+    reserve_payloads(mut b, maps)?
     let tables: Vec<Translation> = []
     for i in 0..(maps.len / 2) {
         let seg = member(maps, i)?
@@ -145,7 +169,7 @@ priv fn merged(maps: [std.ReadMap], records: u64) -> std.bytes.Bytes fails { Rej
     }
     merge_cells(mut b.cells, maps, tables)?
     merge_terms(mut b.terms, maps, tables)?
-    assemble(b, records, ANCHOR)
+    move b
 }
 
 priv fn merge_segments(dir: str, mut inv: Inventory, maps: [std.ReadMap], args: Vec<str>)
@@ -160,10 +184,14 @@ priv fn merge_segments(dir: str, mut inv: Inventory, maps: [std.ReadMap], args: 
         if rows != 0 {
             let base = if start == 0 { 0u64 } else { inv.entries[start].base }
             let records = if end == inv.entries.len() { inv.records } else { inv.entries[end - 1].end }
-            let data = merged(maps[2 * start..2 * end], records)?
-            let entry = store_segment(dir, mut inv, data, base)?
-            if entry.rows != rows { fail reject("merge_count") }
-            inv.entries[start] = move entry
+            let b = merged(maps[2 * start..2 * end])?
+            let sections = columns(b)
+            let h = header(sections, records, ANCHOR)
+            if word(h, 24) != rows || word(h, 40) > 0xffffffff { fail reject("merge_count") }
+            let key = reserve_name(dir, mut inv)?
+            write_parts(filename(dir, inv.directory, key), h, sections)?
+            let file = Artifact { key, bytes: word(h, 8), stamp: word(h, 192) }
+            inv.entries[start] = Entry { file, mask: absent(), base, end: records, rows, deleted: 0 }
             next += 1
         }
         for i in end..inv.entries.len() {

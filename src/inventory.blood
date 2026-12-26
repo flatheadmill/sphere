@@ -78,10 +78,20 @@ priv fn reserve_name(dir: str, mut inv: Inventory) -> u64
 
 priv fn write_new(path: str, data: [u8]) needs { std.sys.Fs, Events }
     fails { std.sys.IoError, Rejection } {
+    write_parts(path, data, [])?
+}
+
+priv fn write_parts(path: str, data: [u8], sections: [[u8]]) needs { std.sys.Fs, Events }
+    fails { std.sys.IoError, Rejection } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
     defer std.sys.Fs.close(move fd)?
     Events.phase("created")?
     std.sys.Fs.write_all(fd, data)?
+    let zeros: [u8; 8] = [0; 8]
+    for s in sections {
+        std.sys.Fs.write_all(fd, s)?
+        if padding(s.len) > 0 { std.sys.Fs.write_all(fd, zeros[0..padding(s.len)])? }
+    }
     Events.phase("written")?
     std.sys.Fs.sync(fd, .Stable)?
     Events.phase("synced")?

@@ -49,27 +49,38 @@ priv fn padding(n: u64) -> u64 {
     (8 - n % 8) % 8
 }
 
-priv fn assemble(b: Builder, records: u64, scheme: u64) -> std.bytes.Bytes {
-    let sections: [[u8]; 8] = [
+priv fn columns(b: Builder) -> [[u8]; 8] from { b } {
+    [
         b.ordinals.view_of(), b.geometry.offsets.view_of(), b.envelopes.offsets.view_of(),
         b.geometry.data.view_of(), b.envelopes.data.view_of(), b.cells.view_of(),
         b.terms.offsets.view_of(), b.terms.data.view_of()
     ]
+}
+
+priv fn header(sections: [[u8]; 8], records: u64, scheme: u64) -> std.bytes.Bytes {
     let len = HEADER
     for s in sections { len += s.len + padding(s.len) }
-    let out = std.bytes.Bytes.with_capacity(len)
+    let out = std.bytes.Bytes.with_capacity(HEADER)
     out.push_str("SPHERE01")
     out.push_u64_le(len)
     out.push_u64_le(PROJECTION)
-    out.push_u64_le(b.ordinals.len() / 8)
+    out.push_u64_le(sections[0].len / 8)
     out.push_u64_le(records)
-    out.push_u64_le(b.terms.offsets.len() / 8 - 1)
+    out.push_u64_le(sections[6].len / 8 - 1)
     out.push_u64_le(scheme)
     out.push_u64_le(POLICY)
     for s in sections { out.push_u64_le(s.len) }
     for s in sections { out.push_u64_le(std.hash.xxh64(s, 0)) }
     let check = std.hash.xxh64(out, 0)
     out.push_u64_le(check)
+    out
+}
+
+priv fn assemble(b: Builder, records: u64, scheme: u64) -> std.bytes.Bytes {
+    let sections = columns(b)
+    let h = header(sections, records, scheme)
+    let out = std.bytes.Bytes.with_capacity(word(h, 8))
+    out.push_bytes(h)
     for s in sections {
         out.push_bytes(s)
         out.resize(out.len() + padding(s.len), 0)
