@@ -24,6 +24,7 @@ python3 tests/lexical.py ./sphere
 python3 tests/proximity.py ./sphere
 python3 tests/numeric.py ./sphere
 python3 tests/groups.py ./sphere
+python3 tests/conjunction.py ./sphere
 python3 tests/recovery.py blood
 ```
 
@@ -91,7 +92,8 @@ another copy, even when the bytes are identical.
 
 Query, join and delete requests on standard input are limited to 16 MiB.
 A directory query returns `matches` in source order and the exact `total`.
-A cap query without text, a numeric range or a group reports per-segment counts.
+A cap by itself or with just `path` and `eq` reports per-segment counts.
+With the `exact` list form it reports counts for the list instead.
 The limit applies to the entire result. Each match gives its one-based
 input `ordinal`, a `segment` key, a zero-based local `row` and the feature's
 `id` if present. Ordinals continue across adds and
@@ -146,6 +148,44 @@ and each segment retain the declaration. Changing it requires a rebuild.
 The original text declaration without an enclosing `text` member is
 also accepted.
 
+### Combining conditions
+
+Use `exact` and `ranges` in a directory query or on either side of a
+spatial join. Every condition must hold on the same feature. For example,
+find towns in South Dakota with at least 1,000 inhabitants and a recorded
+height below 500:
+
+```sh
+./sphere db regions query <<'EOF'
+{
+  "exact": [
+    {"path": ["place"], "eq": "town"},
+    {"path": ["addr:state"], "eq": "SD"}
+  ],
+  "ranges": [
+    {"path": ["population"], "gte": 1000},
+    {"path": ["measurements", "height"], "lt": 500}
+  ]
+}
+EOF
+```
+
+Omit either list when not needed. A supplied list must have at least
+one item. For a single equality use `path` and `eq` instead of `exact`
+if you prefer. A single `range` can replace `ranges`. Do not use both
+forms of the same condition in one selector. Equality needs no numeric
+declaration or cap. Values keep their JSON types. A null matches an
+explicit null, not a missing property.
+
+The search starts with the shortest equality list in each segment.
+An absent key supplies an empty list. The response reports one item
+per condition in `exact`, in request order, including repetitions.
+Each item gives the total length of its lists (`postings`), the number
+of entries read (`reads`, including repeated reads) and how often
+the search started with this condition (`drives`). Join responses use
+`left_exact` and `right_exact`. These counts describe work on the
+stored lists, including deleted rows. They can change after a merge.
+
 ### Numeric ranges
 
 Use `range` in a directory query or on either side of a join. For example,
@@ -177,16 +217,20 @@ Arrays do not advance the path. A single value must meet both bounds.
 For example, `[5,20,20]` does not match the interval from 10 through
 15. It matches the interval from 5 through 20 once. Separate conditions
 apply to the row, so the same array can satisfy both `eq: 5` and a
-range above 10. Each selector accepts at most one range.
+range above 10. Likewise, two separate ranges, one with `gte: 10` and
+the other with `lte: 15`, match this array. To require one number
+between 10 and 15, put both bounds in one range.
 
-The response reports `range`, or `left_range` and `right_range` in a
-join. The counts `values` and `postings` measure the physical lists
-and entries visited, including deleted entries and repeated values
-in different segments. The `live_rows` count is distinct within the
+The response reports `ranges`, or `left_ranges` and `right_ranges` in a
+join. A single `range` instead gives one object under `range`,
+`left_range` or `right_range`. For each interval the counts `values`
+and `postings` measure the physical lists and entries visited, including
+deleted entries and repeated values in different segments. The `live_rows` count is distinct within the
 range before the other conditions. The time `ns` covers the range
 lookups and forming that set. A range alone needs no geometry reads.
 With a cap, `geometry_decodes` counts features examined for the cap.
-If the query also has text, that count appears under `text` instead.
+This count appears under `text` for a text query, otherwise under
+`range` for the single form or at the top level for a list.
 Use `verify` to compare selection with a scan of the stored features.
 
 ### Repeated objects
@@ -265,8 +309,8 @@ search skips over some entries. The `observations` count includes all
 matching objects and `parents` counts their distinct features before
 deletion. Only `live_rows` excludes deleted features. These counts
 precede the other conditions on the feature. The time `ns` includes
-selection and projection to features. For a cap without text or a
-numeric range the response reports `geometry_decodes` at the top level.
+selection and projection to features. With just group conditions and a
+cap the response reports `geometry_decodes` at the top level.
 
 Each group can have at most 4,294,967,295 observations and as many
 distinct terms per segment. An add can start a new batch before a
@@ -316,15 +360,15 @@ scalars, one for three to five, and two for six or more. Count insertions,
 deletions, substitutions and adjacent swaps by optimal string alignment.
 The length is that of the folded query word, not the stored word.
 
-Use `text` alone or with exact conditions, a numeric range and groups.
+Use `text` alone or with exact conditions, numeric ranges and groups.
 A directory query may also include a spherical cap.
 For each text condition, supply two positive limits:
 
 * `max_expansions` counts distinct matching dictionary words with a live
   posting on the path, across all segments and query words.
 * `max_candidates` counts live rows that pass the posting conjunction,
-  any exact condition, numeric range, group tests and cap before checking strings.
-  A join partner does not reduce this count.
+  all exact conditions, numeric ranges, group tests and the cap before
+  checking strings. A join partner does not reduce this count.
 
 Exceeding either limit fails the request, even if the output limit is
 zero. A bound of 50 candidates can be exceeded even when no stored string
@@ -390,8 +434,9 @@ computed from projected coordinates may differ in the last bits from
 the angle suggested by the input degrees.
 
 Supply an object or an array of objects. Each request needs `relation` and
-`left`. Each side accepts an exact property condition, text, a numeric
-range, group tests or a combination of these.
+`left`. Each side accepts exact conditions, text, numeric ranges,
+group tests or a combination of these. Neither side takes a cap or
+a limit. The join applies its limit to the output, not the inputs.
 A row never matches itself. Distinct rows may have the same `id`.
 
 * With both conditions, each pair has a `left` and a `right` match in the
