@@ -288,6 +288,5 @@ priv fn database(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
     defer close_maps(move maps)
     let inv = snapshot(dir, mut maps, args[2] == "audit")?
     Events.phase("mapped")?
-    if args[2] != "inspect" { fail reject("usage") }
-    describe(inv)?
+    read_collection(inv, maps.view_of(), args)?
 }

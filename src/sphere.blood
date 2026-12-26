@@ -73,12 +73,12 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
             return
         }
         if args[0] == "dump" {
-            walk(seg, true)?
+            walk(seg, true, "")?
             return
         }
         if args[0] == "audit" {
             audit_cells(seg)?
-            walk(seg, false)?
+            walk(seg, false, "")?
         }
         else if args[0] != "inspect" { fail reject("usage") }
         let rows = seg.rows
