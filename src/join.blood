@@ -64,7 +64,7 @@ priv struct JoinSegment {
     drivers: Bits
     probes: Bits
     probe_count: u64
-    prefix: Vec<u32>
+    postings: Vec<PostingWord>
 }
 
 @derive(Default, std.Json)
@@ -204,7 +204,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
         if parts[j].probe_count == 0 { continue }
         if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
         let cap = Probe {
-            center: a.geometry.vertices[0].p, chord: a.extent, prefix: parts[j].prefix.view_of()
+            center: a.geometry.vertices[0].p, chord: a.extent, postings: parts[j].postings.view_of()
         }
         cell_ranges(parts[j].seg, cap, mut ranges)?
         result.stats.ranges += ranges.len()
@@ -304,19 +304,25 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
     std.sys.Stdio.write_out(out)?
 }
 
-// In cell order, equal prefix counts at the ends of a range mean
-// that no live row in it satisfies the probed condition.
-priv fn eligible_prefix(seg: Segment, probes: Bits) -> Vec<u32> fails { Rejection } {
-    let prefix: Vec<u32> = Vec.with_capacity(seg.rows + 1)
-    let count: u32 = 0
-    prefix.push(count)
+// Remember the first eligible posting beyond each word. A probe can
+// then test any cell range with one word and no per-row offset table.
+priv fn eligible_postings(seg: Segment, probes: Bits) -> Vec<PostingWord> fails { Rejection } {
+    let words: Vec<PostingWord> = Vec.filled((seg.rows + 63) / 64, PostingWord { bits: 0, next: 0 })
     for i in 0..seg.rows {
         let row = std.bytes.load_u32_le(seg.cells, i * 12 + 8).to_u64()
         if row >= seg.rows { fail reject("posting_row") }
-        if has(probes, row) { count += 1 }
-        prefix.push(count)
+        if has(probes, row) {
+            words[i / 64].bits = words[i / 64].bits | (1u64 << (i % 64))
+        }
     }
-    move prefix
+    let next = seg.rows
+    let i = words.len()
+    while i > 0 {
+        i -= 1
+        words[i].next = next
+        if words[i].bits != 0 { next = 64 * i + words[i].bits.trailing_zeros() }
+    }
+    move words
 }
 
 priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode)
@@ -338,9 +344,9 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
         result.stats.probe_rows += probe_count
         if !plan.pairs { result.rows.push(bits(seg.rows)) }
         result.seen.push(bits(seg.rows))
-        let prefix: Vec<u32> = if probe_count == 0 { [] } else { eligible_prefix(seg, right)? }
+        let postings: Vec<PostingWord> = if probe_count == 0 { [] } else { eligible_postings(seg, right)? }
         parts.push(JoinSegment {
-            seg: move seg, mask, drivers: move left, probes: move right, probe_count, prefix: move prefix
+            seg: move seg, mask, drivers: move left, probes: move right, probe_count, postings: move postings
         })
     }
     drive(parts.view_of(), plan, mut result)?

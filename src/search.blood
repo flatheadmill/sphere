@@ -63,17 +63,33 @@ priv struct CellRange {
 }
 
 @derive(Copy)
+priv struct PostingWord {
+    bits: u64
+    next: u64
+}
+
+@derive(Copy)
 priv struct Probe {
     center: V
     chord: f64
-    prefix: [u32]
+    postings: [PostingWord]
+}
+
+// A join supplies the eligible rows in posting order. A regular cap
+// search leaves the slice empty and visits every spatial candidate.
+priv fn occupied(q: Probe, start: u64, end: u64) -> bool {
+    if start == end { return false }
+    if q.postings.len == 0 { return true }
+    let w = q.postings[start / 64]
+    let rest = w.bits >> (start % 64)
+    if rest == 0 { return w.next < end }
+    rest.trailing_zeros() < end - start
 }
 
 // Each nonempty range is emitted once. The split excludes the parent
 // postings from all four child ranges.
 priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges: Vec<CellRange>) {
-    if start == end { return }
-    if q.prefix.len > 0 && q.prefix[start] == q.prefix[end] { return }
+    if !occupied(q, start, end) { return }
     // The quadratic face projection has slope at most 8/3. Normalizing
     // cannot increase distance on a face. Half the diagonal in ST times
     // that slope is less than twice the width. An anchor can reach a
@@ -93,7 +109,7 @@ priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges:
     // The cell itself falls between the second and third children.
     let left = lower(seg.cells, start, end, c.id)
     let right = lower(seg.cells, left, end, c.id + 1)
-    if left < right && (q.prefix.len == 0 || q.prefix[left] != q.prefix[right]) {
+    if occupied(q, left, right) {
         ranges.push(CellRange { start: left, end: right })
     }
     let first = lower(seg.cells, start, left, c.id - (c.step >> 1))
@@ -125,7 +141,7 @@ priv fn cell_ranges(seg: Segment, q: Probe, mut ranges: Vec<CellRange>) fails { 
 
 priv fn candidates(seg: Segment, q: Cap) -> Bits fails { Rejection } {
     let ranges: Vec<CellRange> = []
-    cell_ranges(seg, Probe { center: q.center, chord: q.chord, prefix: [] }, mut ranges)?
+    cell_ranges(seg, Probe { center: q.center, chord: q.chord, postings: [] }, mut ranges)?
     let found = bits(seg.rows)
     for r in ranges {
         for i in r.start..r.end {
@@ -297,5 +313,20 @@ priv fn queries(seg: Segment, compare: bool)
         while it.next(root) is .Some(request) { query(seg, request, compare)? }
     } else {
         query(seg, root, compare)?
+    }
+}
+
+test "a probe skips complete words without missing the ends of a range" {
+    let words = [
+        PostingWord { bits: 1u64 << 63, next: 128 },
+        PostingWord { bits: 0, next: 128 },
+        PostingWord { bits: 1, next: 131 }
+    ]
+    let q = Probe { center: position(0.0, 0.0)?.p, chord: 0.0, postings: words }
+    for start in 0..132 {
+        for end in start..132 {
+            let hit = (start <= 63 && end > 63) || (start <= 128 && end > 128)
+            assert occupied(q, start, end) == hit
+        }
     }
 }
