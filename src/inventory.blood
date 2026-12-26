@@ -270,9 +270,11 @@ priv fn mutate(dir: str, args: Vec<str>)
     let inv = current(dir)?
     let maps: Vec<std.ReadMap> = Vec.new()
     defer close_maps(move maps)
-    inventory_maps(dir, inv, mut maps, false)?
+    inventory_maps(dir, inv, mut maps, args[2] == "merge")?
     if args[2] == "delete" && args.len() == 3 {
         delete_rows(dir, mut inv, maps.view_of())?
+    } else if args[2] == "merge" {
+        merge_segments(dir, mut inv, maps.view_of(), args)?
     } else if args[2] == "add" {
         add_input(dir, mut inv, args)?
     } else if args[2] == "gc" && (args.len() == 3 || (args.len() == 4 && args[3] == "apply")) {
@@ -286,7 +288,7 @@ priv fn database(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
     fails { Rejection, std.sys.IoError, std.os.Errno } {
     if args.len() < 3 { fail reject("usage") }
     let dir = args[1].clone()
-    if args[2] == "gc" || args[2] == "add" || args[2] == "delete" {
+    if args[2] == "gc" || args[2] == "add" || args[2] == "delete" || args[2] == "merge" {
         mutate(dir, args)?
         return
     }
