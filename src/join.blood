@@ -216,17 +216,28 @@ priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape, distance: Thres
 // geometries share one scratch slot rather than enlarging every slot.
 priv const SLOTS: u64 = 257
 
-// A box can outlive a decoded shape. Keeping the smaller value lets
-// repeated probes reject distant features without decoding them again.
-@derive(Copy, Default)
-priv struct SavedBox {
-    ordinal: u64
-    axis: u8
-    bounds: ChartBox
+// Keep a small bound even after the decoded shape has been evicted.
+// A box only settles intersection. For proximity use the anchor cap.
+@derive(Copy)
+priv enum SavedBound {
+    Empty,
+    Box { ordinal: u64, axis: u8, bounds: ChartBox },
+    Anchor { ordinal: u64, center: V, extent: f64 },
+}
+
+priv fn excluded(saved: SavedBound, ordinal: u64, a: Shape, distance: Threshold) -> bool {
+    match saved {
+        .Empty => false
+        .Box { ordinal: key, axis, bounds } =>
+            key == ordinal && a.axis == axis && disjoint(a.bounds, bounds)
+        .Anchor { ordinal: key, center, extent } =>
+            key == ordinal && beyond(a.geometry.vertices[0].p, center,
+                a.extent + extent + distance.chord)
+    }
 }
 
 priv struct ProbeCache {
-    boxes: Vec<SavedBox>
+    bounds: Vec<SavedBound>
     keys: Vec<u64>
     shapes: Vec<Shape>
 }
@@ -235,7 +246,7 @@ priv fn probe_cache(count: u64) -> ProbeCache {
     let shapes: Vec<Shape> = []
     for i in 0..(SLOTS + 1) { shapes.push(shape()) }
     ProbeCache {
-        boxes: Vec.filled(if count < 65536 { count } else { 65536u64 }, std.Default.default()),
+        bounds: Vec.filled(if count < 65536 { count } else { 65536u64 }, SavedBound.Empty),
         keys: Vec.filled(SLOTS + 1, 0), shapes: move shapes
     }
 }
@@ -279,18 +290,19 @@ priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSeg
     let ordinal = word(part.seg.ordinals, row * 8)
     if ordinal == 0 { fail reject("ordinal") }
     let index = probe_index(part, at)
-    let pos = index % cache.boxes.len()
-    let saved = cache.boxes[pos]
-    if distance.radians == 0.0 && saved.ordinal == ordinal && a.axis == saved.axis &&
-        disjoint(a.bounds, saved.bounds) {
+    let pos = index % cache.bounds.len()
+    if excluded(cache.bounds[pos], ordinal, a, distance) {
         stats.bounds_hits += 1
         return false
     }
     let slot = lookup_probe(mut cache, mut stats, part.seg, index, ordinal, row)?
-    cache.boxes[pos] = SavedBox {
-        ordinal, axis: cache.shapes[slot].axis, bounds: cache.shapes[slot].bounds
+    let b = cache.shapes[slot]
+    if distance.radians == 0.0 {
+        cache.bounds[pos] = .Box { ordinal, axis: b.axis, bounds: b.bounds }
+    } else {
+        cache.bounds[pos] = .Anchor { ordinal, center: b.geometry.vertices[0].p, extent: b.extent }
     }
-    compare_shapes(mut stats, a, cache.shapes[slot], distance)
+    compare_shapes(mut stats, a, b, distance)
 }
 
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,

@@ -91,6 +91,7 @@ cases = [
     (point(0, 0), point(179.99999999, 0), 179.99999999),
     (point(44, 0), point(46, 0), 2),
     (point(0, 90), equator, 90),
+    (point(0, 89.9999999), equator, 89.9999999),
     (point(0, 1), equator, 1),
     (point(0, 0.00000000001), equator, 0.00000000001),
     (point(6, 0), equator, 1),
@@ -125,6 +126,8 @@ def geometry_checks():
             if d == 0:
                 tests = [(1e-30, 1)]
             elif degrees in (90, 180):
+                requests.append(within(degrees, "deg", **sides))
+                expected.append(1)
                 tests = [(math.nextafter(d, 0), 0), (d, 1), (math.nextafter(d, math.inf), 1)]
             else:
                 delta = min(d * 1e-6, 1e-14)
@@ -212,6 +215,16 @@ with tempfile.TemporaryDirectory() as tmp:
                 dict(distance=dict(radius_metres=1, extra=2))):
         declaration.write_text(json.dumps(bad))
         call("init", root / "bad", declaration, error="directory_config")
+
+    # A saved bound must admit disjoint boxes within the threshold.
+    # The third driver can use a probe that both prior drivers missed.
+    load("bounds", [point(x, 0) for x in (0, 0, 3, 1, 4)])
+    any_row = dict(path=["label"], eq="all")
+    q = within(1.1, "deg", left=any_row)
+    response, = db("join", request=q)
+    assert response["stats"]["bounds_hits"] > 0
+    assert [(m["left"]["ordinal"], m["right"]["ordinal"])
+            for m in response["matches"]] == [(1, 2), (1, 4), (2, 4), (3, 5)]
 
     # Substitute a well formed segment with the same rows and a different radius.
     load("first", points, earth)
