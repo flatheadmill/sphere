@@ -1,0 +1,131 @@
+namespace sphere
+
+priv const ANCESTOR: u64 = 1
+priv const ANCHOR: u64 = 2
+priv const PAD: f64 = 1e-12
+priv const ORDER: [[u64; 4]; 4] = [
+    [0, 1, 3, 2], [0, 2, 3, 1], [3, 2, 0, 1], [3, 1, 0, 2]
+]
+priv const INVERSE: [[u64; 4]; 4] = [
+    [0, 1, 3, 2], [0, 3, 1, 2], [2, 3, 1, 0], [2, 1, 3, 0]
+]
+priv const TURN: [u64; 4] = [1, 0, 0, 3]
+
+priv fn coordinate(u: f64) -> u64 {
+    let t = if u >= 0.0 { 0.5 * (1.0 + 3.0 * u).sqrt() }
+        else { 1.0 - 0.5 * (1.0 - 3.0 * u).sqrt() }
+    std.num.min((t * 1073741824.0).to_u64(), 1073741823)
+}
+
+priv fn uv(t: f64) -> f64 {
+    if t >= 0.5 { (4.0 * t * t - 1.0) / 3.0 }
+    else { (1.0 - 4.0 * (1.0 - t) * (1.0 - t)) / 3.0 }
+}
+
+priv fn direction(f: u64, s: f64, t: f64) -> V {
+    let u = uv(s)
+    let v = uv(t)
+    let a = match f {
+        0 => V { x: 1.0, y: u, z: v }
+        1 => V { x: -u, y: 1.0, z: v }
+        2 => V { x: -u, y: -v, z: 1.0 }
+        3 => V { x: -1.0, y: -v, z: -u }
+        4 => V { x: v, y: -1.0, z: -u }
+        _ => V { x: v, y: u, z: -1.0 }
+    }
+    unit(a)
+}
+
+priv fn hilbert(f: u64, i: u64, j: u64, level: u64) -> u64 {
+    let prefix = f
+    let axis = f & 1
+    for depth in 0..level {
+        let bit = 29 - depth
+        let ij = (((i >> bit) & 1) << 1) | ((j >> bit) & 1)
+        let pos = INVERSE[axis][ij]
+        prefix = (prefix << 2) | pos
+        axis = axis ^ TURN[pos]
+    }
+    ((prefix << 1) | 1) << (60 - 2 * level)
+}
+
+@derive(Copy)
+priv struct Posting {
+    cell: u64
+    row: u32
+}
+
+priv fn post_geometry(mut cells: Vec<Posting>, g: Geometry, row: u32, scheme: u64) {
+    let first = g.vertices[0].p
+    let f = face(first)
+    let p = chart(f, first)
+    let i = coordinate(p.x / p.z)
+    let j = coordinate(p.y / p.z)
+    let level: u64 = 30
+    if scheme == ANCESTOR {
+        let diff: u64 = 0
+        for v in g.vertices {
+            if face(v.p) != f {
+                for root in 0..6 {
+                    cells.push(Posting { cell: hilbert(root, 0, 0, 0), row })
+                }
+                return
+            }
+            let q = chart(f, v.p)
+            diff = diff | (i ^ coordinate(q.x / q.z)) | (j ^ coordinate(q.y / q.z))
+        }
+        level = diff.leading_zeros() - 34
+    } else if g.kind != POINT {
+        // The cap about first is convex in the admitted domain. Its
+        // radius bounds every edge and the bounded side of each shell.
+        let far: f64 = 0.0
+        for v in g.vertices {
+            let d = sub(v.p, first)
+            far = far.max(dot(d, d))
+        }
+        let extent = far.sqrt() + PAD
+        let allowance = 2.0 / 1073741824.0
+        while level > 0 && allowance < extent {
+            level -= 1
+            allowance *= 2.0
+        }
+    }
+    cells.push(Posting { cell: hilbert(f.to_u64(), i, j, level), row })
+}
+
+priv fn write_cells(mut out: std.bytes.Bytes, mut cells: Vec<Posting>) {
+    cells.sort_unstable_by { a, b =>
+        if a.cell == b.cell { a.row.cmp(b.row) } else { a.cell.cmp(b.cell) }
+    }
+    for post_cell in cells {
+        out.push_u64_le(post_cell.cell)
+        out.push_u32_le(post_cell.row)
+    }
+}
+
+priv fn audit_cells(seg: Segment) fails { Rejection } {
+    let prev: u64 = 0
+    let id: u64 = 0
+    for i in 0..(seg.cells.len / 12) {
+        let cell = word(seg.cells, i * 12)
+        let row = std.bytes.load_u32_le(seg.cells, i * 12 + 8).to_u64()
+        if cell == 0 || cell >> 61 >= 6 || cell.trailing_zeros() % 2 != 0 ||
+            cell < prev || row >= seg.rows || (cell == prev && row <= id) {
+            fail reject("cell_order")
+        }
+        prev = cell
+        id = row
+    }
+}
+
+test "face axes and Hilbert child orientations are inverse" {
+    for f in 0..6 {
+        let q = chart(f.to_u8(), direction(f, 0.25, 0.75))
+        assert coordinate(q.x / q.z) == 268435456
+        assert coordinate(q.y / q.z) == 805306368
+        for axis in 0..4 {
+            for pos in 0..4 { assert INVERSE[axis][ORDER[axis][pos]] == pos }
+        }
+    }
+    assert hilbert(0, 536870912, 536870912, 30) == 0x1000000000000001
+}
