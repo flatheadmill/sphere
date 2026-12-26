@@ -237,14 +237,19 @@ priv fn condition(mut key: std.bytes.Bytes, request: std.json.DocNode, path_keys
     scalar(mut key, value)?
 }
 
-priv fn parse_query(request: std.json.DocNode) -> Request fails { Rejection } {
-    unique_keys(request)?
+priv fn query_cap(request: std.json.DocNode) -> Cap fails { Rejection } {
     let .Some(center) = request.get("center") else { fail reject("center") }
     let .Some(angle) = request.get("radians") else { fail reject("radians") }
     let .Some(radius) = angle.as_f64() else { fail reject("radians") }
-    let q = cap(pair(center)?.p, radius)?
+    cap(pair(center)?.p, radius)?
+}
+
+priv fn parse_query(request: std.json.DocNode, text: bool) -> Request fails { Rejection } {
+    unique_keys(request)?
+    let all = text && request.get("center") is .None
+    let q = if all { cap(position(0.0, 0.0)?.p, PI)? } else { query_cap(request)? }
     let key = std.bytes.Bytes.new()
-    let fields: u64 = 2
+    let fields: u64 = if all { 1 } else if text { 3 } else { 2 }
     if request.get("path") is .Some(path_keys) {
         condition(mut key, request, path_keys)?
         fields += 2
@@ -305,7 +310,7 @@ priv fn search(seg: Segment, spec: Request, compare: bool, mask: [u8], segment: 
 
 priv fn query(seg: Segment, request: std.json.DocNode, compare: bool)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
-    let spec = parse_query(request)?
+    let spec = parse_query(request, false)?
     let found = search(seg, spec, compare, "", 0, spec.limit)?
     let total = found.stats.total
     let count = found.stats.candidates

@@ -1,0 +1,293 @@
+namespace sphere
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TextRequest {
+    path: Vec<str>
+    analyzer: str
+    query: str
+    edits: str
+    max_expansions: u64
+    max_candidates: u64
+    max_scans: u64 = 2000000
+    max_postings: u64 = 20000000
+}
+
+priv struct TextPlan {
+    request: TextRequest
+    field: u32
+    words: Vec<Vec<u32>>
+    required: u64
+    exact: bool
+}
+
+priv fn text_plan(inv: Inventory, n: std.json.DocNode) -> TextPlan fails { Rejection } {
+    let .Some(c) = inv.text else { fail reject("text_unconfigured") }
+    let req: TextRequest = std.json.decode_bytes(n.raw_bytes()) catch {
+        std.json.Bad { .. } => fail reject("text_request")
+    }
+    if req.analyzer != c.analyzer { fail reject("analyzer") }
+    let exact = req.edits == "exact"
+    if !exact && req.edits != c.policy { fail reject("text_policy") }
+    if req.max_candidates == 0 || req.max_expansions == 0 ||
+        req.max_scans == 0 || req.max_postings == 0 { fail reject("text_bound") }
+    let path = std.json.encode(req.path)
+    let field: u64 = 0
+    while field < c.paths.len() && std.json.encode(c.paths[field]) != path { field += 1 }
+    if field == c.paths.len() { fail reject("text_path") }
+    let tokens: Vec<Vec<u8>> = []
+    analyze(mut tokens, req.query, true)?
+    tokens.sort_unstable_by { a, b => std.bytes.cmp(a, b) }
+    let words: Vec<Vec<u32>> = []
+    for i in 0..tokens.len() {
+        if i > 0 && std.bytes.cmp(tokens[i], tokens[i - 1]) == .Equal { continue }
+        words.push(scalars(tokens[i])?)
+    }
+    let required = (1u64 << words.len()) - 1
+    TextPlan { request: move req, field: field.to_u32(), words: move words, required, exact }
+}
+
+@derive(Default, std.Json)
+priv struct TextStats {
+    scans: u64
+    expansions: u64
+    postings: u64
+    candidates: u64
+    strings: u64
+    comparisons: u64
+    verified: u64
+    selection_ns: u64
+    verification_ns: u64
+}
+
+priv struct Selection {
+    rows: Vec<Bits>
+    stats: TextStats
+}
+
+// A stored token may satisfy several distinct query tokens.
+priv fn token_matches(plan: TextPlan, token: [u8], mut stats: TextStats) -> u64
+    fails { Rejection } {
+    let codes = scalars(token)?
+    let matched: u64 = 0
+    for i in 0..plan.words.len() {
+        let q = plan.words[i].view_of()
+        let edits = if plan.exact { 0u64 } else { allowance(q.len) }
+        stats.comparisons += 1
+        if near_token(q, codes, edits) { matched = matched | (1u64 << i) }
+    }
+    matched
+}
+
+priv fn stored_match(plan: TextPlan, root: std.json.DocNode, mut stats: TextStats) -> bool
+    fails { Rejection } {
+    let .Some(props) = root.get("properties") else { fail reject("missing_properties") }
+    let values: Vec<str> = []
+    strings(mut values, props, plan.request.path.view_of())
+    let tokens: Vec<Vec<u8>> = []
+    for value in values {
+        stats.strings += 1
+        analyze(mut tokens, value, false)?
+        let matched: u64 = 0
+        for token in tokens {
+            matched = matched | token_matches(plan, token, mut stats)?
+            if matched == plan.required { return true }
+        }
+    }
+    false
+}
+
+priv struct Expansion {
+    seen: Map<Vec<u8>, bool>
+    stats: TextStats
+}
+
+// Charge the scan and posting limits for physical work. Charge an
+// expansion once across segments and only if a live posting exists.
+priv fn read_postings(mut work: Expansion, plan: TextPlan, mut matched: Vec<u32>,
+    mask: [u8], token: [u8], postings: [u8], flags: u64) fails { Rejection } {
+    let count = postings.len / 4
+    if count > plan.request.max_postings - work.stats.postings { fail reject("text_postings") }
+    work.stats.postings += count
+    let live = false
+    for i in 0..count {
+        let row = std.bytes.load_u32_le(postings, 4 * i).to_u64()
+        if row >= matched.len() { fail reject("posting_row") }
+        if masked(mask, row) { continue }
+        if !live {
+            live = true
+            if work.seen.index_of_slice_opt(token) is .None {
+                if work.stats.expansions == plan.request.max_expansions {
+                    fail reject("text_expansions")
+                }
+                let copy: Vec<u8> = Vec.with_capacity(token.len)
+                copy.push_bytes(token)
+                work.seen.insert(move copy, true)
+                work.stats.expansions += 1
+            }
+        }
+        matched[row] = matched[row] | flags.to_u32()
+    }
+}
+
+priv fn expand_terms(mut work: Expansion, plan: TextPlan, seg: Segment, mask: [u8]) -> Vec<u32>
+    fails { Rejection } {
+    let matched: Vec<u32> = Vec.filled(seg.rows, 0)
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_u32_be(plan.field)
+    if plan.exact {
+        for i in 0..plan.words.len() {
+            if work.stats.scans == plan.request.max_scans { fail reject("text_scans") }
+            work.stats.scans += 1
+            prefix.truncate(4)
+            for c in plan.words[i] { let _ = prefix.push_scalar(c) }
+            let hits = find_term(seg.lexical, prefix)?
+            read_postings(mut work, plan, mut matched, mask, prefix.view_of()[4..prefix.len()],
+                hits, 1u64 << i)?
+        }
+    } else {
+        let end = seg.lexical.offsets.len / 8 - 1
+        let at = lower_term(seg.lexical, prefix)?
+        while at < end {
+            let record_data = item(seg.lexical, at)?
+            let key = term_key(record_data)?
+            if key.len < 5 || key.len > 259 { fail reject("text_key") }
+            if std.bytes.load_u32_be(key, 0) != plan.field { break }
+            if work.stats.scans == plan.request.max_scans { fail reject("text_scans") }
+            work.stats.scans += 1
+            let token = key[4..key.len]
+            let flags = token_matches(plan, token, mut work.stats)?
+            if flags != 0 {
+                read_postings(mut work, plan, mut matched, mask, token,
+                    record_data[8 + key.len..record_data.len], flags)?
+            }
+            at += 1
+        }
+    }
+    move matched
+}
+
+// Intersect with exact predicates on this side before charging a row.
+// Cell candidates alone cannot settle the bound since they can change
+// with the layout of the segments.
+priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
+    mask: [u8], key: [u8], window: Option<Cap>) -> Bits fails { Rejection } {
+    let flags = expand_terms(mut work, plan, seg, mask)?
+    let exact = if key.len == 0 { bits(0) } else { filter_rows(seg, key)? }
+    let spatial = bits(0)
+    if window is .Some(q) { spatial = candidates(seg, q)? }
+    let rows = bits(seg.rows)
+    let g = empty_geometry()
+    for row in 0..seg.rows {
+        if flags[row].to_u64() != plan.required || (key.len != 0 && !has(exact, row)) { continue }
+        if window is .Some(q) {
+            if !has(spatial, row) { continue }
+            decode_geometry(mut g, item(seg.geometry, row)?, false)?
+            if !matches(q, g) { continue }
+        }
+        if work.stats.candidates == plan.request.max_candidates { fail reject("text_candidates") }
+        work.stats.candidates += 1
+        mark(mut rows, row)?
+    }
+    move rows
+}
+
+priv fn verify_strings(mut stats: TextStats, plan: TextPlan, seg: Segment, mut rows: Bits)
+    fails { Rejection } {
+    let doc = std.json.Doc.new()
+    for i in 0..rows.words.len() {
+        let pending = rows.words[i]
+        rows.words[i] = 0
+        while pending != 0 {
+            let row = 64 * i + pending.trailing_zeros()
+            pending = pending & (pending - 1)
+            read_envelope(mut doc, item(seg.envelopes, row)?)?
+            if stored_match(plan, doc.root(), mut stats)? {
+                mark(mut rows, row)?
+                stats.verified += 1
+            }
+        }
+    }
+}
+
+// The verify command reads the properties and geometry directly.
+// It does not use either term table to decide which rows to check.
+priv fn check_membership(plan: TextPlan, seg: Segment, mask: [u8], key: [u8],
+    window: Option<Cap>, rows: Bits) fails { Rejection } {
+    let doc = std.json.Doc.new()
+    let g = empty_geometry()
+    let keys: Vec<Vec<u8>> = []
+    let stats: TextStats = std.Default.default()
+    for row in 0..seg.rows {
+        if masked(mask, row) {
+            if has(rows, row) { fail reject("deleted_match") }
+            continue
+        }
+        read_envelope(mut doc, item(seg.envelopes, row)?)?
+        let hit = stored_match(plan, doc.root(), mut stats)?
+        if hit && key.len != 0 {
+            property_keys(mut keys, doc.root())?
+            hit = false
+            for k in keys {
+                if std.bytes.cmp(k, key) == .Equal { hit = true }
+            }
+        }
+        if hit && window is .Some(q) {
+            decode_geometry(mut g, item(seg.geometry, row)?, false)?
+            hit = matches(q, g)
+        }
+        if hit != has(rows, row) { fail reject("wrong_membership") }
+    }
+}
+
+priv fn select_text(inv: Inventory, maps: [std.ReadMap], n: std.json.DocNode,
+    key: [u8], window: Option<Cap>, compare: bool) -> Selection fails { Rejection } {
+    let started = std.perf.now_ns()
+    let plan = text_plan(inv, n)?
+    let work = Expansion { seen: Map.new(), stats: std.Default.default() }
+    let rows: Vec<Bits> = []
+    for i in 0..inv.entries.len() {
+        rows.push(candidate_rows(mut work, plan, member(maps, i)?, mask_for(maps, i), key, window)?)
+    }
+    let selected = std.perf.now_ns()
+    work.stats.selection_ns = selected - started
+    // No envelope reads until the complete directory meets the bounds.
+    for i in 0..rows.len() {
+        verify_strings(mut work.stats, plan, member(maps, i)?, mut rows[i])?
+    }
+    work.stats.verification_ns = std.perf.now_ns() - selected
+    if compare {
+        for i in 0..rows.len() {
+            check_membership(plan, member(maps, i)?, mask_for(maps, i), key, window, rows[i])?
+        }
+    }
+    Selection { rows: move rows, stats: move work.stats }
+}
+
+priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection, limit: u64)
+    needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let doc = std.json.Doc.new()
+    let generation = inv.generation
+    let total = selected.stats.verified
+    let stats = std.json.encode(selected.stats)
+    out.push_str("{\"generation\":$generation,\"total\":$total,\"text\":$stats,\"matches\":[")
+    let count: u64 = 0
+    for i in 0..selected.rows.len() {
+        if count == limit { break }
+        let seg = member(maps, i)?
+        for k in 0..selected.rows[i].words.len() {
+            if count == limit { break }
+            let pending = selected.rows[i].words[k]
+            while pending != 0 && count < limit {
+                let row = k * 64 + pending.trailing_zeros()
+                pending = pending & (pending - 1)
+                if count > 0 { out.push_byte(',') }
+                write_match(mut out, mut doc, seg, inv.entries[i].file.key, row)?
+                count += 1
+            }
+        }
+    }
+    out.push_str("]}\n")
+    std.sys.Stdio.write_out(out)?
+}

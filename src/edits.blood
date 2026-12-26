@@ -1,0 +1,58 @@
+namespace sphere
+
+priv fn scalars(bytes: [u8]) -> Vec<u32> fails { Rejection } {
+    let text = std.bytes.to_str(bytes) catch { std.Malformed => fail reject("term_utf8") }
+    let codes: Vec<u32> = Vec.with_capacity(bytes.len)
+    for c: u32 in text.chars() { codes.push(c) }
+    move codes
+}
+
+priv fn allowance(len: u64) -> u64 {
+    if len < 3 { 0 } else if len < 6 { 1 } else { 2 }
+}
+
+// Optimal string alignment. A path costing at most two edits stays
+// within two diagonals of the main one. Slot 3 holds column i on row
+// i. The outside slots supply the two missing neighbours at the edges.
+priv fn near_token(a: [u32], b: [u32], edits: u64) -> bool {
+    if a.len > b.len + edits || b.len > a.len + edits { return false }
+    let older: [u64; 7] = [3; 7]
+    let prior: [u64; 7] = [3, 3, 3, 0, 1, 2, 3]
+    for i in 1..(a.len + 1) {
+        let line: [u64; 7] = [3; 7]
+        let start = if i > 2 { i - 2 } else { 0u64 }
+        let end = if i + 2 < b.len { i + 2 } else { b.len }
+        for j in start..(end + 1) {
+            let k = j + 3 - i
+            if j == 0 {
+                line[k] = i
+                continue
+            }
+            let score = prior[k] + (if a[i - 1] == b[j - 1] { 0u64 } else { 1u64 })
+            if prior[k + 1] + 1 < score { score = prior[k + 1] + 1 }
+            if line[k - 1] + 1 < score { score = line[k - 1] + 1 }
+            if i > 1 && j > 1 && a[i - 2] == b[j - 1] && a[i - 1] == b[j - 2] &&
+                older[k] + 1 < score {
+                score = older[k] + 1
+            }
+            line[k] = score
+        }
+        older = prior
+        prior = line
+    }
+    prior[b.len + 3 - a.len] <= edits
+}
+
+test "adjacent transposition costs one edit and cannot reuse a letter" {
+    let a = scalars("riverside")?
+    let b = scalars("riversdie")?
+    assert near_token(a, b, 1)
+    assert !near_token(a, b, 0)
+    assert !near_token(scalars("caxxxx")?, scalars("abcxxxx")?, 2)
+    assert near_token(scalars("medium")?, scalars("miduim")?, 2)
+    assert near_token(scalars("medium")?, scalars("xxmedium")?, 2)
+    assert near_token(scalars("medium")?, scalars("medi")?, 2)
+    assert !near_token(scalars("medium")?, scalars("med")?, 2)
+    assert allowance(2) == 0 && allowance(3) == 1
+    assert allowance(5) == 1 && allowance(6) == 2
+}

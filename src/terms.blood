@@ -141,7 +141,7 @@ priv fn term_key(record_data: [u8]) -> [u8] from { record_data } fails { Rejecti
     record_data[8..8 + n]
 }
 
-priv fn find_term(terms: Table, key: [u8]) -> [u8] from { terms } fails { Rejection } {
+priv fn lower_term(terms: Table, key: [u8]) -> u64 fails { Rejection } {
     let lo: u64 = 0
     let hi = terms.offsets.len / 8 - 1
     while lo < hi {
@@ -149,10 +149,20 @@ priv fn find_term(terms: Table, key: [u8]) -> [u8] from { terms } fails { Reject
         let row = item(terms, mid)?
         let name = term_key(row)?
         match std.bytes.cmp(name, key) {
-            .Equal => return row[8 + name.len..row.len]
+            .Equal => return mid
             .Less => lo = mid + 1
             .Greater => hi = mid
         }
+    }
+    lo
+}
+
+priv fn find_term(terms: Table, key: [u8]) -> [u8] from { terms } fails { Rejection } {
+    let at = lower_term(terms, key)?
+    if at < terms.offsets.len / 8 - 1 {
+        let data = item(terms, at)?
+        let name = term_key(data)?
+        if std.bytes.cmp(name, key) == .Equal { return data[8 + name.len..data.len] }
     }
     terms.data[0..0]
 }
