@@ -72,9 +72,13 @@ priv struct JoinStats {
     driver_rows: u64
     probe_rows: u64
     ranges: u64
+    pruned_postings: u64
     candidates: u64
     live_candidates: u64
     eligible: u64
+    ordered_skips: u64
+    settled_skips: u64
+    cache_hits: u64
     driver_decodes: u64
     probe_decodes: u64
     distinct_probes: u64
@@ -183,12 +187,18 @@ priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment, 
     let ordinal = word(seg.ordinals, row * 8)
     if ordinal == 0 { fail reject("ordinal") }
     let slot = ordinal % SLOTS
-    if cache.keys[slot] == ordinal { return slot }
+    if cache.keys[slot] == ordinal {
+        stats.cache_hits += 1
+        return slot
+    }
     let data = item(seg.geometry, row)?
     if data.len < 10 { fail reject("short_geometry") }
     if std.bytes.load_u32_le(data, 2) > 1024 {
         slot = SLOTS
-        if cache.keys[slot] == ordinal { return slot }
+        if cache.keys[slot] == ordinal {
+            stats.cache_hits += 1
+            return slot
+        }
     }
     decode_geometry(mut cache.shapes[slot].geometry, data, false)?
     prepare(mut cache.shapes[slot])
@@ -199,7 +209,7 @@ priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment, 
 }
 
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
-    mut cache: ProbeCache, mut ranges: Vec<CellRange>, mut result: JoinResult) fails { Rejection } {
+    mut cache: ProbeCache, mut ranges: CellRanges, mut result: JoinResult) fails { Rejection } {
     for j in 0..parts.len {
         if parts[j].probe_count == 0 { continue }
         if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
@@ -207,9 +217,10 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
             center: a.geometry.vertices[0].p, chord: a.extent, postings: parts[j].postings.view_of()
         }
         cell_ranges(parts[j].seg, cap, mut ranges)?
-        result.stats.ranges += ranges.len()
+        result.stats.ranges += ranges.spans.len()
+        result.stats.pruned_postings += ranges.pruned
         // Anchor postings occur once per row and the ranges are disjoint.
-        for r in ranges {
+        for r in ranges.spans {
             for at in r.start..r.end {
                 let row = std.bytes.load_u32_le(parts[j].seg.cells, at * 12 + 8).to_u64()
                 if row >= parts[j].seg.rows { fail reject("posting_row") }
@@ -218,12 +229,16 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                 result.stats.live_candidates += 1
                 if !has(parts[j].probes, row) { continue }
                 result.stats.eligible += 1
-                if j == driver.index {
-                    if row == driver.row { continue }
-                    if plan.self_join && (row < driver.row) != plan.drive_right { continue }
+                if j == driver.index && (row == driver.row ||
+                    (plan.self_join && (row < driver.row) != plan.drive_right)) {
+                    result.stats.ordered_skips += 1
+                    continue
                 }
                 let probe = Address { index: j, row }
-                if settled(result, plan, driver, probe) { continue }
+                if settled(result, plan, driver, probe) {
+                    result.stats.settled_skips += 1
+                    continue
+                }
                 if !has(result.seen[j], row) {
                     mark(mut result.seen[j], row)?
                     result.stats.distinct_probes += 1
@@ -239,10 +254,10 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
 }
 
 priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { Rejection } {
-    if result.stats.probe_rows == 0 { return }
+    if result.stats.probe_rows == 0 || result.stats.driver_rows == 0 { return }
     let a = shape()
     let cache = probe_cache()
-    let ranges: Vec<CellRange> = []
+    let ranges: CellRanges = std.Default.default()
     for i in 0..parts.len {
         for k in 0..parts[i].drivers.words.len() {
             let pending = parts[i].drivers.words[k]
@@ -254,6 +269,9 @@ priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { 
                 result.stats.driver_decodes += 1
                 result.stats.vertices += a.geometry.vertices.len()
                 probe_segments(parts, plan, driver, a, mut cache, mut ranges, mut result)?
+                if !plan.pairs && !plan.return_driver && result.total == result.stats.probe_rows {
+                    return
+                }
             }
         }
     }

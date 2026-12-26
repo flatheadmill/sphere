@@ -86,10 +86,19 @@ priv fn occupied(q: Probe, start: u64, end: u64) -> bool {
     rest.trailing_zeros() < end - start
 }
 
+@derive(Default)
+priv struct CellRanges {
+    spans: Vec<CellRange>
+    pruned: u64
+}
+
 // Each nonempty range is emitted once. The split excludes the parent
 // postings from all four child ranges.
-priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges: Vec<CellRange>) {
-    if !occupied(q, start, end) { return }
+priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges: CellRanges) {
+    if !occupied(q, start, end) {
+        ranges.pruned += end - start
+        return
+    }
     // The quadratic face projection has slope at most 8/3. Normalizing
     // cannot increase distance on a face. Half the diagonal in ST times
     // that slope is less than twice the width. An anchor can reach a
@@ -103,14 +112,16 @@ priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges:
     let inner = q.chord - 2.0 * c.width - PAD
     if c.step == 1 || end - start <= 4 || q.chord >= 2.0 ||
         (inner > 0.0 && d2 <= inner * inner) {
-        ranges.push(CellRange { start, end })
+        ranges.spans.push(CellRange { start, end })
         return
     }
     // The cell itself falls between the second and third children.
     let left = lower(seg.cells, start, end, c.id)
     let right = lower(seg.cells, left, end, c.id + 1)
     if occupied(q, left, right) {
-        ranges.push(CellRange { start: left, end: right })
+        ranges.spans.push(CellRange { start: left, end: right })
+    } else {
+        ranges.pruned += right - left
     }
     let first = lower(seg.cells, start, left, c.id - (c.step >> 1))
     let last = lower(seg.cells, right, end, c.id + (c.step >> 1))
@@ -120,9 +131,10 @@ priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges:
     visit(seg, q, child(c, 3), last, end, mut ranges)
 }
 
-priv fn cell_ranges(seg: Segment, q: Probe, mut ranges: Vec<CellRange>) fails { Rejection } {
+priv fn cell_ranges(seg: Segment, q: Probe, mut ranges: CellRanges) fails { Rejection } {
     if seg.scheme == 0 { fail reject("no_spatial_index") }
-    ranges.clear()
+    ranges.spans.clear()
+    ranges.pruned = 0
     let start: u64 = 0
     for f in 0..6 {
         let end = lower(seg.cells, start, seg.cells.len / 12, (f + 1) << 61)
@@ -140,10 +152,10 @@ priv fn cell_ranges(seg: Segment, q: Probe, mut ranges: Vec<CellRange>) fails { 
 }
 
 priv fn candidates(seg: Segment, q: Cap) -> Bits fails { Rejection } {
-    let ranges: Vec<CellRange> = []
+    let ranges: CellRanges = std.Default.default()
     cell_ranges(seg, Probe { center: q.center, chord: q.chord, postings: [] }, mut ranges)?
     let found = bits(seg.rows)
-    for r in ranges {
+    for r in ranges.spans {
         for i in r.start..r.end {
             mark(mut found, std.bytes.load_u32_le(seg.cells, i * 12 + 8).to_u64())?
         }
