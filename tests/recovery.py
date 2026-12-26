@@ -215,3 +215,164 @@ with tempfile.TemporaryDirectory() as tmp:
     current = db("join")
     assert current["generation"] == 4 and current["total"] == 1
     print("recovery checks passed")
+
+    # The first record lacks a separator. The second batch has no
+    # accepted rows and the last has no new rejections.
+    point = (b'\x1e{"type":"Feature","properties":{"key":1},'
+             b'"geometry":{"type":"Point","coordinates":[1,2]}}\n')
+    bad = b"\x1e?\n"
+    batches = [b"missing separator\n" + point, bad + bad, point + bad, point * 2]
+    data = b"".join(batches)
+    source.write_bytes(data)
+    (work / "base").write_bytes(point)
+    token = 'a"b'
+    staged = ("add", "input", token, "2")
+
+    def start():
+        init()
+        db("add", "base", "original")
+        return db("inspect")
+
+    def interrupt(phase, *operation):
+        with paused(phase, "db", directory, *operation) as p:
+            status = db("status")
+            kill(p)
+        assert db("status") == status
+        return status["active"]
+
+    def checkpoint():
+        return json.loads((work / directory / "ADD").read_bytes()[16:])
+
+    def artifact(key):
+        return work / directory / f"sphere.{old['directory']}.{key}"
+
+    def answers():
+        p = launch(("db", directory, *staged))
+        assert p.wait(timeout=10) == 0
+        receipt = json.load(p.stdout)
+        errors = p.stderr.read()
+        assert [json.loads(x)["ordinal"] for x in errors.splitlines()] == [2, 4, 5, 7]
+        check([1, 3, 6, 8, 9], 5)
+        assert db("status") == dict(generation=old["generation"] + 1, active=None)
+        assert not (work / directory / "ADD").exists()
+        assert db("join")["total"] == 10
+        entries = db("inspect")["entries"]
+        files = [artifact(e["file"]["key"]).read_bytes() for e in entries]
+        dump = subprocess.check_output([work / "sphere", "db", directory, "dump"], cwd=work)
+        return receipt, errors, files, dump
+
+    directory = "control"
+    old = start()
+    reference = answers()
+    assert answers() == reference
+
+    directory = "staged"
+    old = start()
+    root = work / directory
+    assert interrupt("after_checkpoint", *staged)["offset"] == 0
+    assert interrupt("staged_segment", *staged)["records"] == 0
+    assert db("gc", "apply")["unreferenced"]
+    progress = interrupt("batch_saved", *staged)
+    assert progress["token"] == token and progress["records"] == 2
+    assert progress["offset"] == len(batches[0])
+    first = checkpoint()
+    segment = artifact(first["entries"][0]["file"]["key"])
+    log = artifact(first["receipt"]["log"]["key"])
+    prefix = log.read_bytes()
+    check([1], 1)
+    assert db("inspect") == old
+    for op in [("merge",), ("delete",), ("add", "base", "original"), ("add", "base", "different")]:
+        assert b"add_active" in db(*op, ok=False)
+    for op in [("abort", "wrong"), (*staged[:-1], "3"), (*staged, "1000")]:
+        assert b"token_conflict" in db(*op, ok=False)
+
+    assert interrupt("rejections", *staged) == progress
+    assert log.read_bytes().startswith(prefix) and len(log.read_bytes()) > len(prefix)
+    (work / "SHORT_LOG").touch()
+    db(*staged, ok=False)
+    (work / "SHORT_LOG").unlink()
+    assert log.read_bytes() == prefix + b'{"o'
+    assert checkpoint() == first
+    for changed in [data[:-1], b"!" + data[1:], data[:-2] + b"!\n"]:
+        source.write_bytes(changed)
+        db(*staged, ok=False)
+        assert log.read_bytes() == prefix + b'{"o'
+    source.write_bytes(data)
+    for path in [log, segment, root / "ADD"]:
+        saved = path.read_bytes()
+        for broken in [saved[:7], b"!" + saved[1:]]:
+            path.write_bytes(broken)
+            db(*staged, ok=False)
+            assert path.read_bytes() == broken
+            if path.name == "ADD":
+                for op in [("status",), ("abort", token), ("gc", "apply"), ("delete",)]:
+                    db(*op, ok=False)
+            assert db("inspect") == old
+        path.write_bytes(saved)
+
+    # Do not accept a good header on a changed rejection prefix.
+    log.write_bytes(prefix[:-1] + b"!" + b"tail")
+    db(*staged, ok=False)
+    assert log.read_bytes().endswith(b"!tail")
+    log.write_bytes(prefix + b"tail")
+    assert interrupt("batch_saved", *staged)["records"] == 4
+    assert checkpoint()["entries"] == first["entries"]
+    assert interrupt("staged_segment", *staged)["records"] == 4
+    assert db("gc", "apply")["unreferenced"]
+    assert log.exists() and segment.exists()
+    assert interrupt("trailer", *staged)["records"] == 6
+    assert interrupt("batch_saved", *staged)["offset"] == len(data)
+    assert db("inspect") == old
+    assert interrupt("before_rename", *staged)["offset"] == len(data)
+    assert interrupt("after_rename", *staged) is None
+    assert (root / "ADD").exists()
+    assert b"already_published" in db("abort", token, ok=False)
+    assert answers() == reference
+
+    for phase in ("before_clear", "after_clear"):
+        directory = "completed-" + phase
+        old = start()
+        assert interrupt(phase, *staged) is None
+        assert answers() == reference
+        directory = "aborted-" + phase
+        old = start()
+        root = work / directory
+        current_bytes = (root / "CURRENT").read_bytes()
+        active = interrupt("batch_saved", *staged)
+        key = checkpoint()["entries"][0]["file"]["key"]
+        source.unlink()
+        assert interrupt(phase, "abort", token) == (active if phase == "before_clear" else None)
+        if phase == "before_clear":
+            assert db("abort", token) == {"aborted": True}
+        db("abort", token, ok=False)
+        assert (root / "CURRENT").read_bytes() == current_bytes
+        assert artifact(key).exists() and key in db("gc", "apply")["unreferenced"]
+        assert not artifact(key).exists() and db("inspect") == old
+        source.write_bytes(data)
+        assert answers() == reference
+        assert db("inspect")["entries"][1]["file"]["key"] == key
+
+    directory = "all-bad"
+    old = start()
+    source.write_bytes(bad * 5)
+    assert interrupt("batch_saved", *staged)["segments"] == 0
+    assert db("gc", "apply")["unreferenced"] == []
+    result = db(*staged)
+    assert result["records"] == result["rejected"] == 5
+    check([1], 1)
+
+    directory = "empty"
+    old = start()
+    source.write_bytes(b"")
+    assert interrupt("after_checkpoint", *staged)["records"] == 0
+    assert db(*staged)["records"] == 0
+    check([1], 1)
+
+    directory = "byte-limit"
+    old = start()
+    source.write_bytes(point * 3)
+    by_bytes = ("add", "input", token, "50", str(len(point)))
+    assert interrupt("batch_saved", *by_bytes)["offset"] == len(point)
+    assert db(*by_bytes)["records"] == 3
+    check([1, 2, 3, 4], 4)
+    print("staged add, rejection log, status, abort and retry checks passed")

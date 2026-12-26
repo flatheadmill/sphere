@@ -96,78 +96,135 @@ priv fn store_segment(dir: str, mut inv: Inventory, data: [u8], base: u64) -> En
     Entry { file, mask: absent(), base, end: seg.records, rows: seg.rows, deleted: 0 }
 }
 
-priv fn log_fd(log: Option<std.os.Fd>) -> view std.os.Fd from { log } fails { Rejection } {
-    match log {
-        .Some(fd) => fd
-        .None => fail reject("missing_log")
+// Frame the prefix just as build_batch does. Even an initial record
+// missing its separator counts as one rejected record.
+priv fn source_prefix(data: [u8], c: Checkpoint) -> std.hash.Xxh64 fails { Rejection } {
+    if c.offset != 0 && c.offset < data.len && data[c.offset] != 30 {
+        fail reject("checkpoint_boundary")
     }
-}
-
-priv fn close_log(move log: Option<std.os.Fd>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    match move log {
-        .Some(fd) => std.sys.Fs.close(move fd)?
-        .None => ()
-    }
-}
-
-// The rejection log is a separate immutable file. It can be much
-// larger than the inventory if an entire stream is rejected.
-priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
-    needs { std.sys.Fs, std.sys.Stdio, Events } fails { Rejection, std.sys.IoError } {
-    let log: Option<std.os.Fd> = .None
-    defer close_log(move log)?
-    let key: u64 = 0
-    let len: u64 = 0
     let h = std.hash.Xxh64.new(0)
-    let source = std.hash.Xxh64.new(0)
     let at: u64 = 0
-    while at < data.len {
-        let base = inv.records
-        let b = build_batch(data, at, base, r.batch, r.budget, E7, ANCHOR, true, false,
-            inv.text, inv.distance, inv.numeric, inv.groups)?
-        source.update(data[at..b.next])
-        at = b.next
+    let rows: u64 = 0
+    while at < c.offset {
+        let end = std.bytes.find_byte(data, at + 1, c.offset, 30)
+        h.update(data[at..end])
+        rows += 1
+        at = end
+    }
+    if rows != c.receipt.records || h.finish() != c.prefix { fail reject("checkpoint_prefix") }
+    // Continue a copy so the batch writer still has the prefix hash.
+    let all = h
+    all.update(data[c.offset..data.len])
+    if all.finish() != c.receipt.digest { fail reject("token_conflict") }
+    h
+}
+
+priv fn check_staged(dir: str, inv: Inventory, c: Checkpoint)
+    needs { std.sys.Fs } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
+    for e in c.entries {
+        let map = map_file(filename(dir, inv.directory, e.file.key), e.file.bytes)?
+        defer std.ReadMap.close(move map)?
+        check_entry(inv, e, open_segment(map.view_of(), false)?, config)?
+    }
+}
+
+priv fn log_prefix(fd: std.os.Fd, log: Artifact, complete: bool) -> std.hash.Xxh64
+    needs { std.sys.Fs } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move map)?
+    let buf = map.view_of()[0..log.bytes]
+    let h = std.hash.Xxh64.new(0)
+    if complete {
+        validate_log(log, buf, true)?
+    } else {
+        h.update(buf)
+        if std.bytes.cmp(buf[0..8], "SPHREJ01") != .Equal || word(buf, 8) != log.key ||
+            h.finish() != log.stamp { fail reject("checkpoint_log") }
+    }
+    h
+}
+
+// A write can reach the file before ADD names it. Drop that tail
+// only after checking all the bytes the checkpoint does name.
+priv fn resume_log(dir: str, c: Checkpoint) -> std.hash.Xxh64
+    needs { std.sys.Fs } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let log = c.receipt.log
+    if log.key == 0 { return std.hash.Xxh64.new(0) }
+    let fd = std.sys.Fs.open(filename(dir, c.directory, log.key), .ReadWriteNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.len < log.bytes { fail reject("checkpoint_log") }
+    let h = log_prefix(fd, log, c.offset == c.receipt.bytes)?
+    if info.len > log.bytes {
+        std.sys.Fs.truncate(fd, log.bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    h
+}
+
+priv fn append_log(dir: str, mut inv: Inventory, mut log: Artifact, mut h: std.hash.Xxh64,
+    errors: [u8], complete: bool) needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError } {
+    if errors.len == 0 && (!complete || log.key == 0) { return }
+    let fresh = log.key == 0
+    if fresh { log.key = reserve_name(dir, mut inv)? }
+    let path = filename(dir, inv.directory, log.key)
+    let fd = std.sys.Fs.open(path, if fresh { .CreateNew } else { .WriteOnlyNoFollow })?
+    defer std.sys.Fs.close(move fd)?
+    if fresh {
+        let header = std.bytes.Bytes.new()
+        header.push_str("SPHREJ01")
+        header.push_u64_le(log.key)
+        std.sys.Fs.write_all(fd, header)?
+        h.update(header)
+        log.bytes = header.len()
+    }
+    // write_at writes the whole slice or fails. A failure can leave
+    // a partial tail, but the checkpoint still has the old length.
+    if errors.len > 0 {
+        let _ = std.sys.Fs.write_at(fd, log.bytes, errors)?
+        log.bytes += errors.len
+        h.update(errors)
+        log.stamp = h.finish()
+        Events.phase("rejections")?
+    }
+    if complete {
+        let trailer = std.bytes.Bytes.new()
+        trailer.push_u64_le(log.stamp)
+        let _ = std.sys.Fs.write_at(fd, log.bytes, trailer)?
+        log.bytes += 8
+        Events.phase("trailer")?
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn partition(dir: str, mut inv: Inventory, mut c: Checkpoint, data: [u8],
+    mut source: std.hash.Xxh64, mut log: std.hash.Xxh64)
+    needs { std.sys.Fs, std.sys.Stdio, Events } fails { Rejection, std.sys.IoError } {
+    while c.offset < data.len {
+        let base = c.receipt.base + c.receipt.records
+        let b = build_batch(data, c.offset, base, c.receipt.batch, c.receipt.budget, E7, ANCHOR,
+            true, false, inv.text, inv.distance, inv.numeric, inv.groups)?
+        source.update(data[c.offset..b.next])
+        c.offset = b.next
+        c.prefix = source.finish()
+        let complete = c.offset == data.len
+        if complete && c.prefix != c.receipt.digest { fail reject("source_changed") }
         let accepted = b.counts[1] + b.counts[2] + b.counts[3]
-        inv.records += accepted + b.counts[0]
-        inv.live += accepted
-        r.records += accepted + b.counts[0]
-        r.rejected += b.counts[0]
-        r.points += b.counts[1]
-        r.lines += b.counts[2]
-        r.areas += b.counts[3]
-        if b.errors.len() > 0 {
-            if log is .None {
-                key = reserve_name(dir, mut inv)?
-                let fd = std.sys.Fs.open(filename(dir, inv.directory, key), .CreateNew)?
-                close_log(std.mem.replace(mut log, .Some(move fd)))?
-            }
-            let fd = log_fd(log)?
-            if len == 0 {
-                let header = std.bytes.Bytes.new()
-                header.push_str("SPHREJ01")
-                header.push_u64_le(key)
-                std.sys.Fs.write_all(fd, header)?
-                h.update(header)
-                len = header.len()
-            }
-            std.sys.Fs.write_all(fd, b.errors)?
-            h.update(b.errors)
-            len += b.errors.len()
-        }
+        c.receipt.records += accepted + b.counts[0]
+        c.receipt.rejected += b.counts[0]
+        c.receipt.points += b.counts[1]
+        c.receipt.lines += b.counts[2]
+        c.receipt.areas += b.counts[3]
+        append_log(dir, mut inv, mut c.receipt.log, mut log, b.errors, complete)?
         if accepted > 0 {
             let entry = store_segment(dir, mut inv, b.data, base)?
-            inv.entries.push(move entry)
+            c.entries.push(move entry)
+            Events.phase("staged_segment")?
         }
+        save_add(dir, mut inv, mut c)?
+        Events.phase("batch_saved")?
     }
-    r.digest = source.finish()
-    if r.rejected == 0 { return }
-    let fd = log_fd(log)?
-    let stamp = h.finish()
-    let trailer = std.bytes.Bytes.new()
-    trailer.push_u64_le(stamp)
-    std.sys.Fs.write_all(fd, trailer)?
-    std.sys.Fs.sync(fd, .Stable)?
-    r.log = Artifact { key, bytes: len + 8, stamp }
 }
 
 // An ordinary open checks identity and length without reading every
@@ -193,7 +250,7 @@ priv fn report_add(dir: str, db: u64, r: Receipt)
     std.sys.Stdio.write_out("\n")?
 }
 
-priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>)
+priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>, move pending: Option<Checkpoint>)
     needs { std.sys.Fs, std.sys.Stdio, Events } fails { std.sys.IoError, std.os.Errno, Rejection } {
     if args.len() < 5 || args.len() > 7 || args[4].is_empty() || args[4].len() > 256 {
         fail reject("usage")
@@ -201,6 +258,7 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>)
     let batch = if args.len() >= 6 { positive(args[5])? } else { 50000 }
     let budget = if args.len() == 7 { positive(args[6])? } else { 67108864 }
     if batch > 0xffffffff { fail reject("batch_limit") }
+    if pending is .Some(p) && p.receipt.token != args[4] { fail reject("add_active") }
     let input = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[3]))?
     defer std.ReadMap.close(move input)?
     let data = input.view_of()
@@ -214,12 +272,38 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>)
         }
     }
     if inv.text is .Some(_) { require_analyzer()? }
-    let r = Receipt {
-        token: args[4].clone(), bytes: data.len, digest: 0, batch, budget, base: inv.records,
-        records: 0, points: 0, lines: 0, areas: 0, rejected: 0, log: absent()
+    let source = std.hash.Xxh64.new(0)
+    let log = std.hash.Xxh64.new(0)
+    let c = match move pending {
+        .Some(p) => {
+            if p.receipt.bytes != data.len || p.receipt.batch != batch || p.receipt.budget != budget {
+                fail reject("token_conflict")
+            }
+            source = source_prefix(data, p)?
+            check_staged(dir, inv, p)?
+            log = resume_log(dir, p)?
+            inv.serial = p.serial
+            move p
+        }
+        .None => {
+            let r = Receipt {
+                token: args[4].clone(), bytes: data.len, digest: std.hash.xxh64(data, 0), batch, budget,
+                base: inv.records, records: 0, points: 0, lines: 0, areas: 0, rejected: 0, log: absent()
+            }
+            let start = Checkpoint {
+                directory: inv.directory, generation: inv.generation, serial: inv.serial,
+                offset: 0, prefix: source.finish(), receipt: move r, entries: []
+            }
+            save_add(dir, mut inv, mut start)?
+            move start
+        }
     }
-    partition(dir, mut inv, mut r, data)?
-    inv.receipts.push(move r)
+    partition(dir, mut inv, mut c, data, mut source, mut log)?
+    inv.records += c.receipt.records
+    inv.live += c.receipt.records - c.receipt.rejected
+    inv.entries.append_move(move c.entries)
+    inv.receipts.push(move c.receipt)
     publish(dir, mut inv)?
+    clear_add(dir)?
     report_add(dir, inv.directory, inv.receipts[inv.receipts.len() - 1])?
 }

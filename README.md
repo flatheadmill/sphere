@@ -84,11 +84,11 @@ A single record larger than the byte limit is rejected without parsing it.
 The limits bound batches, not total process memory. The writer maps the
 source file and builds one batch at a time.
 
-The token `import1` names this add for the life of the directory. **On any
-add failure, retry with the same token, input and limits.** A failure can
-occur after publication. A retry returns the original JSON receipt and
-replays any rejection lines on standard error. The directory checks the
-input length, checksum and limits against the receipt. A new token requests
+**On any add failure, retry with the same token, input and limits.**
+An interrupted add resumes from the last completed batch. A failure can
+also occur after publication. Retrying a published add returns its original
+JSON receipt and replays any rejection lines on standard error. The token
+names a published add for the life of the directory. A new token requests
 another copy, even when the bytes are identical.
 
 Query, join and delete requests on standard input are limited to 16 MiB.
@@ -547,6 +547,51 @@ Row searches may stop testing a row once it has a partner. Use `total` for
 the size of the requested result. The time `ns` includes selection, search
 and result collection but not opening the directory, final sorting or output.
 
+### Resuming an add
+
+To see progress while the writer is running:
+
+```sh
+./sphere db places status
+```
+
+The response gives the published generation and an `active` object, or
+null if no add is pending. The object gives the token, batch limits,
+input length in bytes, byte offset of the next record, records processed,
+rejections and segment count. Progress includes only completed batches.
+The first checkpoint has offset zero. The final offset can equal the input
+length before publication. Status does not wait for the writer lock.
+
+Run the original command again to resume:
+
+```sh
+./sphere db places add input.geojsonseq import1 50000 67108864
+```
+
+A new add checksums the whole input before building segments. A retry
+also reads the whole input, including the unprocessed suffix. It checks
+the record boundaries and checksum of the completed prefix without
+indexing it again. It checks the staged segments as on an ordinary open,
+verifies the rejection log through the saved length and discards any
+uncommitted log tail. Keep the file unchanged and use the same version
+of the program throughout the add.
+
+An unfinished add prevents another add, deletion or merge. Readers,
+including `inspect` and `audit`, see only the published inventory. Collection
+keeps files named by the checkpoint. If the source is lost or you want to
+discard the unfinished work, stop the writer and use its token:
+
+```sh
+./sphere db places abort import1
+```
+
+Abort waits for the writer lock. It does not stop a running process and
+cannot undo a published add. It removes the checkpoint without changing
+the inventory. The abandoned files are now unreferenced. Review them
+with `gc` and use `gc apply` to reclaim the space. Never run an older
+writer or collector that does not recognize checkpoints on a directory
+with an unfinished add.
+
 ### Publication and recovery
 
 Use a local POSIX filesystem. The lock files must be writable even for
@@ -559,6 +604,14 @@ generation from their names or replace the lock files. Open checks lengths,
 headers, identities and masks. Audit also checks the contents of segments
 and rejection logs. Checksums detect accidental damage. They do not protect
 against deliberate changes.
+
+The writer replaces `ADD` after each batch. It names the staged segments
+and the stable part of the rejection log. Only at the end of the input
+does the writer publish the entire add in `CURRENT`, then remove `ADD`.
+If both files describe the completed add, status reports no active add
+and the next writer clears the checkpoint. A damaged checkpoint prevents
+status, writes and collection, including abort. Do not remove files on
+the assumption that a failed command did not publish.
 
 A writer syncs new files and the directory before replacing `CURRENT`, then
 syncs the directory again. If that last sync fails, the publication is

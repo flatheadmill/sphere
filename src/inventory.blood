@@ -9,7 +9,7 @@ priv layer Quiet: Events {
     fn phase(_name: str) {}
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json, Copy, Eq)
 priv struct Artifact {
     key: u64
     bytes: u64
@@ -20,7 +20,7 @@ priv fn absent() -> Artifact {
     Artifact { key: 0, bytes: 0, stamp: 0 }
 }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 priv struct Entry {
     file: Artifact
     mask: Artifact
@@ -30,7 +30,7 @@ priv struct Entry {
     deleted: u64
 }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 priv struct Receipt {
     token: str
     bytes: u64
@@ -167,6 +167,12 @@ priv fn register(mut seen: Map<u64, bool>, key: u64, serial: u64) fails { Reject
     seen.insert(key, true)
 }
 
+priv fn valid_counts(r: Receipt) -> bool {
+    r.rejected <= r.records && r.points <= r.records - r.rejected &&
+        r.lines <= r.records - r.rejected - r.points &&
+        r.areas == r.records - r.rejected - r.points - r.lines
+}
+
 priv fn validate(inv: Inventory) fails { Rejection } {
     if inv.text is .Some(c) { check_config(c)? }
     if inv.distance is .Some(d) { check_radius(d)? }
@@ -178,10 +184,7 @@ priv fn validate(inv: Inventory) fails { Rejection } {
     let high: u64 = 0
     for r in inv.receipts {
         if r.base != high || r.records > inv.records - high ||
-            r.rejected > r.records || r.points > r.records - r.rejected ||
-            r.lines > r.records - r.rejected - r.points ||
-            r.areas != r.records - r.rejected - r.points - r.lines ||
-            r.token.is_empty() || tokens.contains(r.token) {
+            !valid_counts(r) || r.token.is_empty() || tokens.contains(r.token) {
             fail reject("inventory_receipt")
         }
         tokens.insert(r.token.clone(), true)
@@ -237,6 +240,18 @@ priv fn map_file(path: str, bytes: u64) -> std.ReadMap from {}
     std.sys.Fs.mmap_ro_fd(fd)?
 }
 
+priv fn check_entry(inv: Inventory, e: Entry, seg: Segment, config: str) fails { Rejection } {
+    if seg.version != version(inv.text, inv.distance, inv.numeric, inv.groups) ||
+        !same_declaration(seg.config, config) || !group_count_agrees(seg, inv.groups) {
+        fail reject("segment_config")
+    }
+    if seg.stamp != e.file.stamp || seg.scheme != ANCHOR || seg.rows != e.rows ||
+        seg.records != e.end || word(seg.ordinals, 0) <= e.base ||
+        word(seg.ordinals, 8 * (seg.rows - 1)) > e.end {
+        fail reject("wrong_segment")
+    }
+}
+
 priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, audit: bool)
     needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
     Events.phase("opening")?
@@ -251,15 +266,7 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, aud
         maps.push(map_file(filename(dir, inv.directory, e.file.key), e.file.bytes)?)
         let bytes = maps.view_of()[maps.len() - 1].view_of()
         let seg = open_segment(bytes, audit)?
-        if seg.version != version(inv.text, inv.distance, inv.numeric, inv.groups) ||
-            !same_declaration(seg.config, config) || !group_count_agrees(seg, inv.groups) {
-            fail reject("segment_config")
-        }
-        if seg.stamp != e.file.stamp || seg.scheme != ANCHOR || seg.rows != e.rows ||
-            seg.records != e.end || word(seg.ordinals, 0) <= e.base ||
-            word(seg.ordinals, 8 * (seg.rows - 1)) > e.end {
-            fail reject("wrong_segment")
-        }
+        check_entry(inv, e, seg, config)?
         if e.deleted != 0 {
             maps.push(map_file(filename(dir, inv.directory, e.mask.key), e.mask.bytes)?)
             validate_mask(e, maps.view_of()[maps.len() - 1].view_of())?
@@ -280,7 +287,7 @@ priv fn snapshot(dir: str, mut maps: Vec<std.ReadMap>, audit: bool) -> Inventory
     inv
 }
 
-priv fn collect_files(dir: str, inv: Inventory, apply: bool)
+priv fn collect_files(dir: str, inv: Inventory, pending: Option<Checkpoint>, apply: bool)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let keep: Map<u64, bool> = Map.new()
     for r in inv.receipts {
@@ -289,6 +296,10 @@ priv fn collect_files(dir: str, inv: Inventory, apply: bool)
     for e in inv.entries {
         keep.insert(e.file.key, true)
         if e.deleted > 0 { keep.insert(e.mask.key, true) }
+    }
+    if pending is .Some(c) {
+        for e in c.entries { keep.insert(e.file.key, true) }
+        if c.receipt.rejected > 0 { keep.insert(c.receipt.log.key, true) }
     }
     let pin = std.sys.Fs.lock_path("$dir/readers", .Exclusive)?
     defer std.sys.Fs.Lock.release(move pin)
@@ -321,14 +332,19 @@ priv fn mutate(dir: str, args: Vec<str>)
     let maps: Vec<std.ReadMap> = Vec.new()
     defer close_maps(move maps)
     inventory_maps(dir, inv, mut maps, false)?
-    if args[2] == "delete" && args.len() == 3 {
+    let pending = active_add(dir, inv)?
+    if args[2] == "add" {
+        add_input(dir, mut inv, args, move pending)?
+    } else if args[2] == "abort" && args.len() == 4 {
+        abort_add(dir, inv, pending, args[3])?
+    } else if args[2] == "gc" && (args.len() == 3 || (args.len() == 4 && args[3] == "apply")) {
+        collect_files(dir, inv, pending, args.len() == 4)?
+    } else if pending is .Some(_) {
+        fail reject("add_active")
+    } else if args[2] == "delete" && args.len() == 3 {
         delete_rows(dir, mut inv, maps.view_of())?
     } else if args[2] == "merge" {
         merge_segments(dir, mut inv, maps.view_of(), args)?
-    } else if args[2] == "add" {
-        add_input(dir, mut inv, args)?
-    } else if args[2] == "gc" && (args.len() == 3 || (args.len() == 4 && args[3] == "apply")) {
-        collect_files(dir, inv, args.len() == 4)?
     } else {
         fail reject("usage")
     }
@@ -338,7 +354,12 @@ priv fn database(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
     fails { Rejection, std.sys.IoError, std.os.Errno } {
     if args.len() < 3 { fail reject("usage") }
     let dir = args[1].clone()
-    if args[2] == "gc" || args[2] == "add" || args[2] == "delete" || args[2] == "merge" {
+    if args[2] == "status" && args.len() == 3 {
+        status(dir)?
+        return
+    }
+    if args[2] == "gc" || args[2] == "add" || args[2] == "delete" ||
+        args[2] == "merge" || args[2] == "abort" {
         mutate(dir, args)?
         return
     }

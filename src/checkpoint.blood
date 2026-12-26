@@ -1,0 +1,171 @@
+namespace sphere
+
+// CURRENT names everything a reader can see. ADD names only the
+// unfinished operation, including the part of its log that is stable.
+@derive(std.Json)
+priv struct Checkpoint {
+    directory: u64
+    generation: u64
+    serial: u64
+    offset: u64
+    prefix: u64
+    receipt: Receipt
+    entries: Vec<Entry>
+}
+
+priv fn save_add(dir: str, mut inv: Inventory, mut c: Checkpoint)
+    needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError } {
+    c.serial = reserve_name(dir, mut inv)?
+    let stage = filename(dir, inv.directory, c.serial)
+    let body = std.json.encode(c)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("SPHADD01")
+    buf.push_u64_le(std.hash.xxh64(body, 0))
+    buf.push_str(body)
+    settle(dir)?
+    write_new(stage, buf)?
+    Events.phase("before_checkpoint")?
+    std.sys.Fs.rename(stage, "$dir/ADD")?
+    Events.phase("after_checkpoint")?
+    settle(dir)?
+    Events.phase("checkpointed")?
+}
+
+priv fn read_add(dir: str) -> Option<Checkpoint>
+    needs { std.sys.Fs } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open("$dir/ADD", .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        e => fail e
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.len < 16 { fail reject("checkpoint_size") }
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move map)?
+    let bytes = map.view_of()
+    if std.bytes.cmp(bytes[0..8], "SPHADD01") != .Equal ||
+        word(bytes, 8) != std.hash.xxh64(bytes[16..bytes.len], 0) {
+        fail reject("checkpoint_checksum")
+    }
+    let c: Checkpoint = std.json.decode_bytes(bytes[16..bytes.len]) catch {
+        std.json.Bad { .. } => fail reject("checkpoint_json")
+    }
+    .Some(move c)
+}
+
+priv fn clear_add(dir: str) needs { std.sys.Fs, Events } fails { std.sys.IoError, Rejection } {
+    Events.phase("before_clear")?
+    std.sys.Fs.remove("$dir/ADD")?
+    Events.phase("after_clear")?
+    settle(dir)?
+}
+
+// A published add can leave its checkpoint behind. No other writer
+// may publish until that checkpoint has been accounted for.
+priv fn completed(inv: Inventory, c: Checkpoint) -> bool fails { Rejection } {
+    let r = c.receipt
+    if c.directory != inv.directory || c.generation == 0 || c.generation > inv.generation ||
+        c.offset > r.bytes || r.records > c.offset || (r.records == 0) != (c.offset == 0) ||
+        (c.offset == r.bytes && c.prefix != r.digest) || r.records > std.u64.MAX - r.base ||
+        r.token.is_empty() || r.token.len() > 256 || r.batch == 0 || r.batch > 0xffffffff ||
+        r.budget == 0 || !valid_counts(r) {
+        fail reject("checkpoint_identity")
+    }
+    if inv.generation != c.generation {
+        if inv.generation - c.generation != 1 || c.offset != r.bytes ||
+            inv.serial <= c.serial || inv.receipts.len() == 0 ||
+            inv.receipts[inv.receipts.len() - 1] != r || c.entries.len() > inv.entries.len() {
+            fail reject("checkpoint_publication")
+        }
+        let start = inv.entries.len() - c.entries.len()
+        if start > 0 && inv.entries[start - 1].end > r.base { fail reject("checkpoint_entries") }
+        for i in 0..c.entries.len() {
+            if inv.entries[start + i] != c.entries[i] { fail reject("checkpoint_entries") }
+        }
+        return true
+    }
+    if inv.records != r.base || c.serial <= inv.serial { fail reject("checkpoint_base") }
+    for old in inv.receipts {
+        if old.token == r.token { fail reject("checkpoint_token") }
+    }
+    if r.rejected == 0 {
+        if r.log != absent() { fail reject("checkpoint_log") }
+    } else if r.log.key <= inv.serial || r.log.key >= c.serial || r.log.bytes <= 16 {
+        fail reject("checkpoint_log")
+    }
+    let rows: u64 = 0
+    let last = r.base
+    let key = inv.serial
+    for e in c.entries {
+        if e.base < last || e.end <= e.base || e.end > r.base + r.records ||
+            e.rows == 0 || e.rows > e.end - e.base || e.rows > 0xffffffff ||
+            e.deleted != 0 || e.mask != absent() || e.file.key <= key ||
+            e.file.key >= c.serial || e.file.key == r.log.key {
+            fail reject("checkpoint_entries")
+        }
+        key = e.file.key
+        last = e.end
+        rows += e.rows
+    }
+    if rows != r.records - r.rejected { fail reject("checkpoint_rows") }
+    false
+}
+
+priv fn active_add(dir: str, inv: Inventory) -> Option<Checkpoint>
+    needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let pending = read_add(dir)?
+    if pending is .Some(c) && completed(inv, c)? {
+        clear_add(dir)?
+        return .None
+    }
+    move pending
+}
+
+priv fn abort_add(dir: str, inv: Inventory, pending: Option<Checkpoint>, token: str)
+    needs { std.sys.Fs, std.sys.Stdio, Events } fails { Rejection, std.sys.IoError } {
+    let .Some(c) = pending else {
+        for r in inv.receipts {
+            if r.token == token { fail reject("already_published") }
+        }
+        fail reject("no_staged_add")
+    }
+    if c.receipt.token != token { fail reject("token_conflict") }
+    clear_add(dir)?
+    std.sys.Stdio.write_out("{\"aborted\":true}\n")?
+}
+
+@derive(std.Json)
+priv struct Progress {
+    token: str
+    batch: u64
+    budget: u64
+    bytes: u64
+    offset: u64
+    records: u64
+    rejected: u64
+    segments: u64
+}
+
+// Read ADD between two reads of CURRENT. A change of generation can
+// otherwise make a valid checkpoint appear to belong to another add.
+priv fn status(dir: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Rejection, std.sys.IoError, std.os.Errno } {
+    loop {
+        let inv = current(dir)?
+        let pending = read_add(dir)?
+        let again = current(dir)?
+        let generation = inv.generation
+        if generation != again.generation || inv.directory != again.directory { continue }
+        let active = "null"
+        if pending is .Some(c) && !completed(inv, c)? {
+            let r = c.receipt
+            active = std.json.encode(Progress {
+                token: r.token.clone(), batch: r.batch, budget: r.budget,
+                bytes: r.bytes, offset: c.offset, records: r.records,
+                rejected: r.rejected, segments: c.entries.len()
+            })
+        }
+        std.sys.Stdio.write_out("{\"generation\":$generation,\"active\":$active}\n")?
+        return
+    }
+}
