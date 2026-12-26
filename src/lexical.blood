@@ -38,6 +38,15 @@ priv fn declaration(config: Option<TextConfig>) -> str {
     ""
 }
 
+// An encoder can change its escaping without changing the declaration.
+// The order of the paths still matters since it assigns field numbers.
+priv fn same_declaration(stored: [u8], expected: str) -> bool {
+    if std.bytes.cmp(stored, expected) == .Equal { return true }
+    if stored.len == 0 || expected.is_empty() { return false }
+    let c = read_config(stored) catch { Rejection { .. } => return false }
+    std.json.encode(c) == expected
+}
+
 // A run can grow or shrink in UTF-8 when folded. Check both lengths.
 // Count query runs before removing repetitions.
 priv fn analyze(mut tokens: Vec<Vec<u8>>, text: str, query: bool) fails { Rejection } {
@@ -106,4 +115,26 @@ test "text paths preserve separate values and simple case folds" {
     assert std.bytes.cmp(keys[0], [0u8,0,0,0,97,195,173]) == .Equal
     assert std.bytes.cmp(keys[1], "\x00\x00\x00\x00b") == .Equal
     assert std.bytes.cmp(keys[2], "\x00\x00\x00\x00c") == .Equal
+}
+
+test "declaration comparison preserves path order but not JSON spelling" {
+    let c = read_config(r#"{"paths":[["a"],["b"]],"analyzer":"unicode18-v1","policy":"osa-v1"}"#)?
+    let other = r#"{"paths":[["b"],["a"]],"analyzer":"unicode18-v1","policy":"osa-v1"}"#
+    let same = r#"{"policy":"osa-v1","paths":[["\u0061"],["b"]],"analyzer":"unicode18-v1"}"#
+    assert same_declaration(same, std.json.encode(c))
+    assert !same_declaration(other, std.json.encode(c))
+}
+
+test "Unicode 18 distinguishes a combining acute from an alphabetic vowel sign" {
+    let doc = std.json.Doc.parse(r#""A\u0301B \u0915\u093e \u03c2 \u023a""#)?
+    let input = doc.root().as_str() ?? ""
+    let tokens: Vec<Vec<u8>> = []
+    analyze(mut tokens, input, true)?
+    assert tokens.len() == 5
+    assert std.bytes.cmp(tokens[0], "a") == .Equal
+    assert std.bytes.cmp(tokens[1], "b") == .Equal
+    let vowel = scalars(tokens[2])?
+    assert vowel.len() == 2 && vowel[0] == 0x0915 && vowel[1] == 0x093e
+    assert scalars(tokens[3])?[0] == 0x03c3
+    assert scalars(tokens[4])?[0] == 0x2c65
 }

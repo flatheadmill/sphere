@@ -239,7 +239,7 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, aud
         maps.push(map_file(filename(dir, inv.directory, e.file.key), e.file.bytes)?)
         let bytes = maps.view_of()[maps.len() - 1].view_of()
         let seg = open_segment(bytes, audit)?
-        if std.bytes.cmp(seg.config, config) != .Equal { fail reject("segment_config") }
+        if !same_declaration(seg.config, config) { fail reject("segment_config") }
         if seg.stamp != e.file.stamp || seg.scheme != ANCHOR || seg.rows != e.rows ||
             seg.records != e.end || word(seg.ordinals, 0) <= e.base ||
             word(seg.ordinals, 8 * (seg.rows - 1)) > e.end {

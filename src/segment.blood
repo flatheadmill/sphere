@@ -164,7 +164,8 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
         let len = word(data, 64 + 8 * i)
         if len > data.len - at { fail reject("section_size") }
         sections[i] = data[at..at + len]
-        if audit && word(data, 64 + (n + i) * 8) != std.hash.xxh64(sections[i], 0) {
+        if (audit || i == 8) && word(data, 64 + (n + i) * 8) != std.hash.xxh64(sections[i], 0) {
+            if i == 8 { fail reject("segment_config") }
             fail reject("section_checksum")
         }
         at += len
