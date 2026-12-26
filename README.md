@@ -3,7 +3,8 @@
 Sphere indexes GeoJSON Text Sequences in immutable geographic segments.
 Its coordinates describe a unit sphere. A search intersects a closed spherical
 cap with the indexed features and can require equality at a property path.
-A join finds intersecting features selected from the same directory.
+A directory can also index words on selected property paths. A join finds
+intersecting features selected from the same directory.
 
 ## Build
 
@@ -18,6 +19,7 @@ blood build --release -o sphere
 python3 tests/segment.py ./sphere
 python3 tests/lifecycle.py ./sphere
 python3 tests/join.py ./sphere
+python3 tests/lexical.py ./sphere
 python3 tests/recovery.py blood
 ```
 
@@ -113,6 +115,75 @@ columns and merges the sorted postings in memory. Allow room for the new
 segment and for the old files on disk. Use smaller runs to limit memory.
 The old addresses expire when their segment is replaced. Collection lists
 unreferenced files by key. Only `gc apply` removes them.
+
+### Text membership
+
+To index words, give `init` a JSON file listing the property paths to
+analyze. The directory retains this declaration. Changing it requires
+rebuilding the directory. Existing directories without a declaration
+continue to support exact properties alone.
+
+```sh
+echo '{"analyzer":"unicode18-v1","policy":"osa-v1","paths":[["name"],["label"]]}' > text.json
+./sphere init names text.json
+./sphere db names add input.geojsonseq import1
+./sphere db names query <<'EOF'
+{
+  "path": ["leisure"], "eq": "park",
+  "text": {
+    "path": ["name"], "query": "Riversdie Park",
+    "analyzer": "unicode18-v1", "edits": "osa-v1",
+    "max_expansions": 100, "max_candidates": 50
+  }
+}
+EOF
+```
+
+The spelling in the query is intentional. Swapping adjacent letters
+costs one edit. Use `edits: "exact"` to require equal analyzed words.
+Both modes require every query word in **one stored string**. Word order
+does not matter, extra words are allowed and a word can be used more
+than once. Thus `park park` finds `Park`, but `river park` does not find
+the array `["River","Park"]`. There is no prefix matching or ranking.
+Use an ordinary `path` and `eq` for equality of the whole original value.
+
+The analyzer takes maximal runs of Unicode 18 alphanumeric characters
+and applies simple case folding. It does not normalize, remove accents
+or divide a run into words by language. For example, a combining acute
+accent separates runs while a precomposed accented letter does not.
+Each run must fit 255 UTF-8 bytes both before and after folding. A longer
+run rejects the feature or query. Non-string values are ignored by the
+text index. Empty stored strings contribute no words. A query must have
+one to 32 words, counting repetitions.
+
+The `osa-v1` rule allows no edits for query words of one or two Unicode
+scalars, one for three to five, and two for six or more. Count insertions,
+deletions, substitutions and adjacent swaps by optimal string alignment.
+The length is that of the folded query word, not the stored word.
+
+Use `text` alone, with an exact condition, with a spherical cap, or with
+both. Either side of a join can use `text` alone or with an exact condition.
+For each text condition, supply two positive limits:
+
+* `max_expansions` counts distinct matching dictionary words with a live
+  posting on the path, across all segments and query words.
+* `max_candidates` counts live rows that pass the posting conjunction,
+  any exact condition and the cap test, before checking stored strings.
+  A join partner does not reduce this count.
+
+Exceeding either limit fails the request, even if the output limit is
+zero. A bound of 50 candidates can be exceeded even when no stored string
+matches all the words. Two optional physical limits are `max_scans`
+(default 2,000,000) and `max_postings` (default 20,000,000). A scan is
+one dictionary entry examined on the path in fuzzy mode or one word
+lookup per segment in exact mode. Physical limits count repeated work
+across segments and include deleted postings. Merging can reduce that work.
+
+The response reports these counts under `text`, or `left_text` and
+`right_text` for the supplied join sides. It also reports strings tested,
+token comparisons, geometry decodes for a cap, verified rows and separate
+times in nanoseconds for selection and verification. The `verify` command
+checks a text query against a direct scan of stored properties and geometry.
 
 ### Spatial joins
 
