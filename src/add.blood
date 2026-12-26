@@ -1,0 +1,155 @@
+namespace sphere
+
+priv struct Batch {
+    next: u64
+    counts: [u64; 4]
+    errors: std.bytes.Bytes
+    data: std.bytes.Bytes
+}
+
+// A batch ends at a record boundary. Count rejected records against
+// both limits. An oversized record is consumed without parsing it.
+priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
+    mode: u8, scheme: u64, index: bool, stream: bool) -> Batch
+    needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
+    let b = builder()
+    let terms = dictionary()
+    let cells: Vec<Posting> = []
+    let keys: Vec<Vec<u8>> = []
+    let doc = std.json.Doc.new()
+    let g = empty_geometry()
+    let row = base
+    let counts: [u64; 4] = [0; 4]
+    let errors = std.bytes.Bytes.new()
+    let at = start
+    while at < input.len && row - base < limit {
+        let end = std.bytes.find_byte(input, at + 1, input.len, 30)
+        if end - start > budget && at > start { break }
+        if row == std.u64.MAX { fail reject("ordinal_exhausted") }
+        row += 1
+        try {
+            if end - at > budget { fail reject("oversized_record") }
+            admit(mut doc, mut g, input[at..end])?
+            if g.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
+            property_keys(mut keys, doc.root())?
+            if index {
+                let id = (row - base - counts[0] - 1).to_u32()
+                for key in keys { post(mut terms, key, id) }
+                post_geometry(mut cells, g, id, scheme)
+                append(mut b, row, doc.root(), g, mode)
+            }
+            counts[g.kind.to_u64()] += 1
+        } catch {
+            Rejection { reason } => {
+                counts[0] += 1
+                let msg = "{\"ordinal\":$row,\"reason\":\"$reason\"}\n"
+                if stream { std.sys.Stdio.write_err_bytes(msg)? }
+                else { errors.push_str(msg) }
+            }
+        }
+        at = end
+    }
+    let data = std.bytes.Bytes.new()
+    if index {
+        if row - base - counts[0] > 0xffffffff { fail reject("too_many_rows") }
+        write_terms(mut b.terms, terms)
+        write_cells(mut b.cells, mut cells)
+        data = assemble(b, row, scheme)
+    }
+    Batch { next: at, counts, errors: move errors, data: move data }
+}
+
+priv fn positive(text: str) -> u64 fails { Rejection } {
+    let value = std.text.parse_u64(text) ?? 0
+    if value == 0 { fail reject("positive_integer") }
+    value
+}
+
+priv fn store_segment(dir: str, mut inv: Inventory, data: [u8], base: u64) -> Entry
+    needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError } {
+    let seg = open_segment(data, false)?
+    let key = reserve_name(dir, mut inv)?
+    write_new(filename(dir, inv.directory, key), data)?
+    let file = Artifact { key, bytes: data.len, stamp: word(data, 192) }
+    Entry { file, mask: absent(), base, end: seg.records, rows: seg.rows, deleted: 0 }
+}
+
+// The rejection log is a separate immutable file. It can be much
+// larger than the inventory if an entire stream is rejected.
+priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
+    needs { std.sys.Fs, std.sys.Stdio, Events } fails { Rejection, std.sys.IoError } {
+    let key = reserve_name(dir, mut inv)?
+    let fd = std.sys.Fs.open(filename(dir, inv.directory, key), .CreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    let h = std.hash.Xxh64.new(0)
+    std.sys.Fs.write_all(fd, "SPHREJ01")?
+    h.update("SPHREJ01")
+    let len: u64 = 8
+    let at: u64 = 0
+    while at < data.len {
+        let base = inv.records
+        let b = build_batch(data, at, base, r.batch, r.budget, E7, ANCHOR, true, false)?
+        at = b.next
+        let accepted = b.counts[1] + b.counts[2] + b.counts[3]
+        inv.records += accepted + b.counts[0]
+        inv.live += accepted
+        r.records += accepted + b.counts[0]
+        r.rejected += b.counts[0]
+        r.points += b.counts[1]
+        r.lines += b.counts[2]
+        r.areas += b.counts[3]
+        if b.errors.len() > 0 {
+            std.sys.Fs.write_all(fd, b.errors)?
+            h.update(b.errors)
+            len += b.errors.len()
+        }
+        if accepted > 0 {
+            let entry = store_segment(dir, mut inv, b.data, base)?
+            inv.entries.push(move entry)
+        }
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    r.log = Artifact { key, bytes: len, stamp: h.finish() }
+}
+
+priv fn report_add(dir: str, db: u64, r: Receipt)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, Rejection } {
+    let log = map_file(filename(dir, db, r.log.key), r.log.bytes)?
+    defer std.ReadMap.close(move log)?
+    let buf = log.view_of()
+    if buf.len < 8 || std.hash.xxh64(buf, 0) != r.log.stamp { fail reject("receipt_checksum") }
+    if buf.len > 8 { std.sys.Stdio.write_err_bytes(buf[8..buf.len])? }
+    std.sys.Stdio.write_out(std.json.encode(r))?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, Events } fails { std.sys.IoError, std.os.Errno, Rejection } {
+    if args.len() < 5 || args.len() > 7 || args[4].is_empty() || args[4].len() > 256 {
+        fail reject("usage")
+    }
+    let batch = if args.len() >= 6 { positive(args[5])? } else { 50000 }
+    let budget = if args.len() == 7 { positive(args[6])? } else { 67108864 }
+    if batch > 0xffffffff { fail reject("batch_limit") }
+    let input = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[3]))?
+    defer std.ReadMap.close(move input)?
+    let data = input.view_of()
+    let digest = std.hash.xxh64(data, 0)
+    for r in inv.receipts {
+        if r.token == args[4] {
+            if r.bytes != data.len || r.digest != digest || r.batch != batch || r.budget != budget {
+                fail reject("token_conflict")
+            }
+            report_add(dir, inv.directory, r)?
+            return
+        }
+    }
+    let r = Receipt {
+        token: args[4].clone(), bytes: data.len, digest, batch, budget, base: inv.records,
+        records: 0, points: 0, lines: 0, areas: 0, rejected: 0, log: absent()
+    }
+    partition(dir, mut inv, mut r, data)?
+    inv.receipts.push(move r)
+    publish(dir, mut inv)?
+    report_add(dir, inv.directory, inv.receipts[inv.receipts.len() - 1])?
+}

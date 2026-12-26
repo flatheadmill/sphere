@@ -92,6 +92,7 @@ priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
     if inv.generation == std.u64.MAX { fail reject("generation_exhausted") }
     inv.generation += 1
     let key = reserve_name(dir, mut inv)?
+    validate(inv)?
     let stage = filename(dir, inv.directory, key)
     let body = std.json.encode(inv)
     let buf = std.bytes.Bytes.new()
@@ -266,7 +267,9 @@ priv fn mutate(dir: str, args: Vec<str>)
     let maps: Vec<std.ReadMap> = Vec.new()
     defer close_maps(move maps)
     inventory_maps(dir, inv, mut maps, false)?
-    if args[2] == "gc" && (args.len() == 3 || (args.len() == 4 && args[3] == "apply")) {
+    if args[2] == "add" {
+        add_input(dir, mut inv, args)?
+    } else if args[2] == "gc" && (args.len() == 3 || (args.len() == 4 && args[3] == "apply")) {
         collect_files(dir, inv, args.len() == 4)?
     } else {
         fail reject("usage")
@@ -277,7 +280,7 @@ priv fn database(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
     fails { Rejection, std.sys.IoError, std.os.Errno } {
     if args.len() < 3 { fail reject("usage") }
     let dir = args[1].clone()
-    if args[2] == "gc" {
+    if args[2] == "gc" || args[2] == "add" {
         mutate(dir, args)?
         return
     }

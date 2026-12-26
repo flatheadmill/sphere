@@ -29,45 +29,11 @@ priv fn admit(mut doc: std.json.Doc, mut g: Geometry, bytes: [u8]) fails { Rejec
 
 priv fn scan(data: [u8], output: str, mode: u8, scheme: u64) needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Rejection } {
-    let b = builder()
-    let terms = dictionary()
-    let cells: Vec<Posting> = []
-    let keys: Vec<Vec<u8>> = []
-    let doc = std.json.Doc.new()
-    let g = empty_geometry()
-    let row: u64 = 0
-    let counts: [u64; 4] = [0; 4]
-    let errors: u64 = 0
-    let at: u64 = 0
-    while at < data.len {
-        row += 1
-        let end = std.bytes.find_byte(data, at + 1, data.len, 30)
-        try {
-            admit(mut doc, mut g, data[at..end])?
-            if g.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
-            property_keys(mut keys, doc.root())?
-            if output != "" {
-                let id = (row - errors - 1).to_u32()
-                for key in keys { post(mut terms, key, id) }
-                post_geometry(mut cells, g, id, scheme)
-                append(mut b, row, doc.root(), g, mode)
-            }
-            counts[g.kind.to_u64()] += 1
-        } catch {
-            Rejection { reason } => {
-                errors += 1
-                std.sys.Stdio.write_err_bytes("{\"ordinal\":$row,\"reason\":\"$reason\"}\n")?
-            }
-        }
-        at = end
-    }
-    if output != "" {
-        if row - errors > 0xffffffff { fail reject("too_many_rows") }
-        write_terms(mut b.terms, terms)
-        write_cells(mut b.cells, mut cells)
-        let segment = assemble(b, row, scheme)
-        std.sys.Fs.write_atomic(output, segment)?
-    }
+    let result = build_batch(data, 0, 0, std.u64.MAX, std.u64.MAX, mode, scheme, output != "", true)?
+    if output != "" { std.sys.Fs.write_atomic(output, result.data)? }
+    let counts = result.counts
+    let errors = counts[0]
+    let row = errors + counts[1] + counts[2] + counts[3]
     let p = counts[1]
     let l = counts[2]
     let a = counts[3]
