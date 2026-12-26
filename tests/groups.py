@@ -111,6 +111,18 @@ def storage():
          batch=100, rejected=len(dead))
     assert compact == segment().read_bytes()
 
+    # No terms are lost when a row is empty, but all later boundaries move.
+    rows = [{}, dict(tags=[{}, {}]), {}, dict(tags=[school]), {}, dict(tags=[school, school]), {}]
+    load("empty-rows", rows, dict(groups=[tags]), batch=10)
+    db("delete", req=[2])
+    db("merge")
+    db("audit")
+    compact = segment().read_bytes()
+    got, = db("verify", req=has(same))
+    assert [x["ordinal"] for x in got["matches"]] == [4, 6]
+    load("empty-holes", [rows[0], False, *rows[2:]], dict(groups=[tags]), batch=10, rejected=1)
+    assert compact == segment().read_bytes()
+
     # Open checks the endpoints. Audit also checks the body.
     load("damage", [dict(tags=[school]), {}, {}, {}], dict(groups=[tags]))
     file = segment()
@@ -120,6 +132,7 @@ def storage():
     assert struct.unpack_from("<4I", data, offset+16) == (0, 1, 1, 1)
     struct.pack_into("<I", data, offset+20, 2)
     file.write_bytes(data)
+    db("query", req=has(any_row(tags)), error="group_bounds")
     db("audit", error="section_checksum")
     db("merge", error="section_checksum")
     struct.pack_into("<I", data, offset+16, 1)
@@ -243,10 +256,27 @@ def invalid():
     db("query", req=has(same), error="groups_unconfigured")
 
 
+def exact_decimals():
+    values = ["-1.201", "-1.2", "-0", "0.0", "1e-400", "1e400", "1e1000000000"]
+    rows = ['{"data":{"history":[{"year":' + v + '}]}}' for v in values]
+    load("decimal", rows, dict(groups=[history]))
+    for step in ["split", "merged"]:
+        if step == "merged":
+            db("merge")
+        for v, want in [("lt:-1.2", [1]), ("eq:0", [3, 4]), ("lte:1e-400", [1, 2, 3, 4, 5]),
+                        ("gt:1e400", [7]), ("eq:10e399", [6])]:
+            op, bound = v.split(":")
+            body = json.dumps(has(scope(history, dict(child="year", **{op: "BOUND"}))))
+            req = body.replace('"BOUND"', bound).encode()
+            got, = db("verify", req=req)
+            assert [x["ordinal"] for x in got["matches"]] == want
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     settings = root / "settings"
     storage()
     selection()
     invalid()
+    exact_decimals()
     print("group admission, projection, joins, text limits and merge checks passed")

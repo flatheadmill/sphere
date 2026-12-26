@@ -117,12 +117,12 @@ priv fn advance(data: [u8], start: u64, target: u64) -> u64 {
 }
 
 @derive(Copy)
-priv struct Projection {
+priv struct ParentCursor {
     end: u64
     next: u64
 }
 
-priv fn project(mut found: Bits, mut cursor: Projection, group: Group, mask: [u8],
+priv fn project(mut found: Bits, mut cursor: ParentCursor, group: Group, mask: [u8],
     observation: u64, mut stats: ScopeStats) fails { Rejection } {
     if observation >= group.count { fail reject("posting_row") }
     stats.observations += 1
@@ -186,7 +186,7 @@ priv fn scope_rows(seg: Segment, mask: [u8], plan: Scope, mut stats: ScopeStats)
         if selected.size == 0 { selected = move rows }
         else { intersect_rows(mut selected, rows) }
     }
-    let cursor = Projection { end: 0, next: 0 }
+    let cursor = ParentCursor { end: 0, next: 0 }
     if lists.len() == 0 {
         for i in 0..selected.words.len() {
             let pending = selected.words[i]
@@ -199,6 +199,7 @@ priv fn scope_rows(seg: Segment, mask: [u8], plan: Scope, mut stats: ScopeStats)
         return move found
     }
     // Read the shortest list in order and seek forward in the others.
+    // Audit checks the order of the entries skipped in those lists.
     // Equalities alone need no bitset over the observations.
     lists.sort_unstable_by { a, b => a.len.cmp(b.len) }
     let positions: Vec<u64> = Vec.filled(lists.len(), 0)
