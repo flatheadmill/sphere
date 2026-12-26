@@ -10,7 +10,8 @@ priv struct Batch {
 // A batch ends at a record boundary. Count rejected records against
 // both limits. An oversized record is consumed without parsing it.
 priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
-    mode: u8, scheme: u64, index: bool, stream: bool, config: Option<TextConfig>) -> Batch
+    mode: u8, scheme: u64, index: bool, stream: bool, config: Option<TextConfig>,
+    distance: Option<DistanceModel>) -> Batch
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
     let b = builder()
     let terms = dictionary()
@@ -59,7 +60,7 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
         write_terms(mut b.terms, terms)
         write_cells(mut b.cells, mut cells)
         write_terms(mut b.lexical, lexical)
-        data = assemble(b, row, scheme, declaration(config))
+        data = assemble(b, row, scheme, declaration(config, distance), distance is .Some(_))
     }
     Batch { next: at, counts, errors: move errors, data: move data }
 }
@@ -106,7 +107,8 @@ priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
     let at: u64 = 0
     while at < data.len {
         let base = inv.records
-        let b = build_batch(data, at, base, r.batch, r.budget, E7, ANCHOR, true, false, inv.text)?
+        let b = build_batch(data, at, base, r.batch, r.budget, E7, ANCHOR, true, false,
+            inv.text, inv.distance)?
         source.update(data[at..b.next])
         at = b.next
         let accepted = b.counts[1] + b.counts[2] + b.counts[3]

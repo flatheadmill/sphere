@@ -27,28 +27,11 @@ priv fn check_config(c: TextConfig) fails { Rejection } {
 }
 
 priv fn read_config(raw: [u8]) -> TextConfig fails { Rejection } {
-    let doc = std.json.Doc.new()
-    parse(mut doc, raw)?
-    unique_keys(doc.root())?
     let config: TextConfig = std.json.decode_bytes(raw) catch {
         std.json.Bad { .. } => fail reject("text_config")
     }
     check_config(config)?
     move config
-}
-
-priv fn declaration(config: Option<TextConfig>) -> str {
-    if config is .Some(c) { return std.json.encode(c) }
-    ""
-}
-
-// An encoder can change its escaping without changing the declaration.
-// The order of the paths still matters since it assigns field numbers.
-priv fn same_declaration(stored: [u8], expected: str) -> bool {
-    if std.bytes.cmp(stored, expected) == .Equal { return true }
-    if stored.len == 0 || expected.is_empty() { return false }
-    let c = read_config(stored) catch { Rejection { .. } => return false }
-    std.json.encode(c) == expected
 }
 
 // A run can grow or shrink in UTF-8 when folded. Check both lengths.

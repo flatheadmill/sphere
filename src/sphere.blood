@@ -29,7 +29,7 @@ priv fn admit(mut doc: std.json.Doc, mut g: Geometry, bytes: [u8]) fails { Rejec
 
 priv fn scan(data: [u8], output: str, mode: u8, scheme: u64) needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Rejection } {
-    let result = build_batch(data, 0, 0, std.u64.MAX, std.u64.MAX, mode, scheme, output != "", true, .None)?
+    let result = build_batch(data, 0, 0, std.u64.MAX, std.u64.MAX, mode, scheme, output != "", true, .None, .None)?
     if output != "" { std.sys.Fs.write_atomic(output, result.data)? }
     let counts = result.counts
     let errors = counts[0]
@@ -44,11 +44,11 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
     fails { std.sys.IoError, std.os.Errno, Rejection } {
     if args.len() < 2 { fail reject("usage") }
     if args[0] == "init" && (args.len() == 2 || args.len() == 3) {
-        let config: Option<TextConfig> = .None
+        let config = DirectoryConfig { text: .None, distance: .None }
         if args.len() == 3 {
             let data = std.sys.Fs.read(args[2])?
-            require_analyzer()?
-            config = .Some(read_config(data)?)
+            config = read_declaration(data)?
+            if config.text is .Some(_) { require_analyzer()? }
         }
         initialize(args[1], move config)?
         return

@@ -1,0 +1,70 @@
+namespace sphere
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+priv struct DistanceModel {
+    radius_metres: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct DirectoryConfig {
+    @std.Json(default: true) text: Option<TextConfig>
+    @std.Json(default: true) distance: Option<DistanceModel>
+}
+
+priv fn check_radius(model: DistanceModel) fails { Rejection } {
+    if !model.radius_metres.is_finite() || model.radius_metres <= 0.0 {
+        fail reject("radius_metres")
+    }
+}
+
+priv fn read_declaration(raw: [u8]) -> DirectoryConfig fails { Rejection } {
+    let doc = std.json.Doc.new()
+    parse(mut doc, raw)?
+    let n = doc.root()
+    unique_keys(n)?
+    if n.get("distance") is .None && n.get("text") is .None {
+        return DirectoryConfig { text: .Some(read_config(raw)?), distance: .None }
+    }
+    let c: DirectoryConfig = std.json.decode_bytes(raw) catch {
+        std.json.Bad { .. } => fail reject("directory_config")
+    }
+    if c.text is .Some(t) { check_config(t)? }
+    else if n.get("text") is .Some(_) { fail reject("directory_config") }
+    if c.distance is .Some(d) { check_radius(d)? }
+    else if n.get("distance") is .Some(_) { fail reject("directory_config") }
+    move c
+}
+
+// Keep the old spelling for text alone so a merge writes the same
+// bytes that a fresh build would write in an older directory.
+priv fn declaration(text: Option<TextConfig>, distance: Option<DistanceModel>) -> str {
+    if distance is .Some(model) {
+        let d = std.json.encode(model)
+        if text is .Some(c) {
+            let t = std.json.encode(c)
+            return "{\"distance\":$d,\"text\":$t}"
+        }
+        return "{\"distance\":$d}"
+    }
+    if text is .Some(c) { return std.json.encode(c) }
+    ""
+}
+
+// An encoder can change its escaping without changing the declaration.
+// The order of the paths still matters since it assigns field numbers.
+priv fn same_declaration(stored: [u8], expected: str) -> bool {
+    if std.bytes.cmp(stored, expected) == .Equal { return true }
+    if stored.len == 0 || expected.is_empty() { return false }
+    let c = read_declaration(stored) catch { Rejection { .. } => return false }
+    declaration(c.text, c.distance) == expected
+}
+
+test "the radius belongs to the directory, not to a request" {
+    let c = read_declaration(r#"{"distance":{"radius_metres":6371000}}"#)?
+    let expected = declaration(c.text, c.distance)
+    assert same_declaration(r#"{"distance":{"radius_metres":6371000.0}}"#, expected)
+    assert !same_declaration(r#"{"distance":{"radius_metres":3390000}}"#, expected)
+    assert !same_declaration("", expected)
+}

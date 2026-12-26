@@ -56,6 +56,7 @@ priv struct Inventory {
     entries: Vec<Entry>
     receipts: Vec<Receipt>
     @std.Json(default: true) text: Option<TextConfig>
+    @std.Json(default: true) distance: Option<DistanceModel>
 }
 
 priv fn filename(dir: str, db: u64, key: u64) -> str {
@@ -98,6 +99,11 @@ priv fn write_parts(path: str, data: [u8], sections: [[u8]]) needs { std.sys.Fs,
     Events.phase("synced")?
 }
 
+priv fn inventory_format(inv: Inventory) -> str {
+    if inv.distance is .Some(_) { return "SPHINV03" }
+    if inv.text is .Some(_) { "SPHINV02" } else { "SPHINV01" }
+}
+
 priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
     fails { Rejection, std.sys.IoError } {
     if inv.generation == std.u64.MAX { fail reject("generation_exhausted") }
@@ -107,7 +113,7 @@ priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
     let stage = filename(dir, inv.directory, key)
     let body = std.json.encode(inv)
     let buf = std.bytes.Bytes.new()
-    buf.push_str(if inv.text is .Some(_) { "SPHINV02" } else { "SPHINV01" })
+    buf.push_str(inventory_format(inv))
     buf.push_u64_le(std.hash.xxh64(body, 0))
     buf.push_str(body)
     // Settle all referenced names before replacing the only root.
@@ -120,7 +126,7 @@ priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
     Events.phase("published")?
 }
 
-priv fn initialize(path: str, move text: Option<TextConfig>) needs { std.sys.Fs, Events, std.sys.Stdio }
+priv fn initialize(path: str, move config: DirectoryConfig) needs { std.sys.Fs, Events, std.sys.Stdio }
     fails { Rejection, std.sys.IoError } {
     let dir = path.clone()
     while dir.ends_with("/") { dir = std.text.strip_suffix(dir, "/") ?? "" }
@@ -136,7 +142,7 @@ priv fn initialize(path: str, move text: Option<TextConfig>) needs { std.sys.Fs,
     std.sys.Fs.Lock.release(move readers)
     let inv = Inventory {
         directory: nonce, generation: 0, serial: 0, records: 0,
-        live: 0, entries: [], receipts: [], text: move text
+        live: 0, entries: [], receipts: [], text: move config.text, distance: config.distance
     }
     publish(stage, mut inv)?
     Events.phase("before_init")?
@@ -158,6 +164,7 @@ priv fn register(mut seen: Map<u64, bool>, key: u64, serial: u64) fails { Reject
 
 priv fn validate(inv: Inventory) fails { Rejection } {
     if inv.text is .Some(c) { check_config(c)? }
+    if inv.distance is .Some(d) { check_radius(d)? }
     if inv.generation == 0 || inv.serial == 0 { fail reject("inventory_generation") }
     let seen: Map<u64, bool> = Map.new()
     let tokens: Map<str, bool> = Map.new()
@@ -199,15 +206,13 @@ priv fn validate(inv: Inventory) fails { Rejection } {
 priv fn current(dir: str) -> Inventory needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
     let raw = std.sys.Fs.read("$dir/CURRENT")?
     let bytes = raw.view_of()
-    let configured = bytes.len >= 16 && std.bytes.cmp(bytes[0..8], "SPHINV02") == .Equal
-    if bytes.len < 16 || (!configured && std.bytes.cmp(bytes[0..8], "SPHINV01") != .Equal) ||
-        word(bytes, 8) != std.hash.xxh64(bytes[16..bytes.len], 0) {
+    if bytes.len < 16 || word(bytes, 8) != std.hash.xxh64(bytes[16..bytes.len], 0) {
         fail reject("inventory_checksum")
     }
     let inv: Inventory = std.json.decode_bytes(bytes[16..bytes.len]) catch {
         std.json.Bad { .. } => fail reject("inventory_json")
     }
-    if configured != (inv.text is .Some(_)) { fail reject("inventory_config") }
+    if std.bytes.cmp(bytes[0..8], inventory_format(inv)) != .Equal { fail reject("inventory_config") }
     validate(inv)?
     inv
 }
@@ -234,12 +239,14 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, aud
         defer std.ReadMap.close(move log)?
         validate_log(r.log, log.view_of(), audit)?
     }
-    let config = declaration(inv.text)
+    let config = declaration(inv.text, inv.distance)
     for e in inv.entries {
         maps.push(map_file(filename(dir, inv.directory, e.file.key), e.file.bytes)?)
         let bytes = maps.view_of()[maps.len() - 1].view_of()
         let seg = open_segment(bytes, audit)?
-        if !same_declaration(seg.config, config) { fail reject("segment_config") }
+        if seg.has_radius != (inv.distance is .Some(_)) || !same_declaration(seg.config, config) {
+            fail reject("segment_config")
+        }
         if seg.stamp != e.file.stamp || seg.scheme != ANCHOR || seg.rows != e.rows ||
             seg.records != e.end || word(seg.ordinals, 0) <= e.base ||
             word(seg.ordinals, 8 * (seg.rows - 1)) > e.end {
