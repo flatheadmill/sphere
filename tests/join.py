@@ -169,6 +169,9 @@ with tempfile.TemporaryDirectory() as tmp:
         roles(a, None, [(i, j) for i in x for j in x if i < j])
         roles(a, a, [(i, j) for i in x for j in x if i != j])
         roles(a, condition("absent"), [])
+        for drive in ["left", "right"]:
+            empty, = queries([join(a, condition("absent"), drive=drive)])
+            assert empty["stats"]["scanned_postings"] == 0
         response, = queries([join(a, b)])
         pair = response["matches"][0]
         assert pair["left"]["id"] == pair["right"]["id"] == 42
