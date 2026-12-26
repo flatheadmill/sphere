@@ -180,4 +180,23 @@ with tempfile.TemporaryDirectory() as tmp:
                 join(a, limit=-1), join(a, unknown=1), join({}, b), join(a, dict(path=["x"])),
                 join(dict(path=[], eq=0)), join(a, condition([])), dict(join(a), relation="within")]:
         call("db", directory, "join", request=bad, ok=False)
+    # A line spanning 59 degrees needs the full chord at its far end.
+    # Give the traversal enough postings to subdivide the face.
+    directory = Path(tmp) / "reach"
+    long_line = line(*[[59 * i / 1100, 0] for i in range(1101)])
+    features = [feature(long_line, dict(group="a"))]
+    features += [feature(point(x / 10, 0), dict(group="b")) for x in range(550, 621)]
+    load(features, 100)
+    roles(a, b, [(1, j) for j in range(2, 43)])
+
+    # In a self join a row with a partner must still be available to
+    # another row. Here the middle line is the only partner of either point.
+    directory = Path(tmp) / "chain"
+    load([feature(g, dict(group="a")) for g in [point(-1, 0), equator, point(1, 0)]], 1)
+    roles(a, None, [(1, 2), (2, 3)])
+
+    # One response must own a consistent inventory even with no segments.
+    directory = Path(tmp) / "empty"
+    call("init", directory)
+    roles(a, b, [])
     print(len(cases), "geometry cases in both orders and both directions, role and limit checks passed")
