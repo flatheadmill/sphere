@@ -3,6 +3,7 @@ from decimal import Decimal
 import json
 import math
 import operator
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -211,4 +212,29 @@ with tempfile.TemporaryDirectory() as tmp:
             join["left"]["text"] = words
             db("join", req=join, error="text_candidates")
             db("join", req=dict(join, right=interval(gt=2, lt=1)), error="range_inverted")
+    # Reordering declared paths must not change the meaning of a stored field number.
+    first = dict(numeric=dict(paths=[["a"], ["b"]]))
+    second = dict(numeric=dict(paths=[["b"], ["a"]]))
+    assert load("ab", [{"a": 1}], first) == 0
+    ab = segment().read_bytes()
+    assert load("ba", [{"a": 1}], second) == 0
+    path = segment()
+    assert len(ab) == path.stat().st_size
+    path.write_bytes(ab)
+    db("inspect", error="segment_config")
+    db("merge", error="segment_config")
+
+    # The last byte of a positive ordered key must be its terminator.
+    assert load("badkey", [{"a": 1}, {"a": 2}], first, batch=1) == 0
+    path = segment()
+    data = bytearray(path.read_bytes())
+    sizes = struct.unpack_from("<11Q", data, 64)
+    start = 248 + sum((size + 7) // 8 * 8 for size in sizes[:7])
+    length, = struct.unpack_from("<Q", data, start)
+    assert data[start+8] == 7 and data[start+7+length] == 0
+    data[start+7+length] = 1
+    path.write_bytes(data)
+    db("query", req=interval(gt=0), error="numeric_key")
+    db("audit", error="section_checksum")
+    db("merge", error="section_checksum")
     print("numeric routing, decimal order, bounds, masks, merge and selection checks passed")

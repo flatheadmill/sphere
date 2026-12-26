@@ -65,19 +65,19 @@ priv fn interval(fields: NumericFields, n: std.json.DocNode) -> Interval fails {
     let path = std.bytes.Bytes.new()
     read_path(mut path, p)?
     let .Some(id) = field_number(fields, path) else { fail reject("range_path") }
-    let lower = n.get("gt") is .Some(_)
-    let upper = n.get("lte") is .Some(_)
+    let exclude_lower = n.get("gt") is .Some(_)
+    let include_upper = n.get("lte") is .Some(_)
     let start = std.bytes.Bytes.new()
     let end = std.bytes.Bytes.new()
     let count: u64 = 1
-    if lower || n.get("gte") is .Some(_) {
-        start = bound_key(n, id, if lower { "gt" } else { "gte" })?
+    if exclude_lower || n.get("gte") is .Some(_) {
+        start = bound_key(n, id, if exclude_lower { "gt" } else { "gte" })?
         count += 1
     } else {
         number_prefix(mut start, id)
     }
-    if upper || n.get("lt") is .Some(_) {
-        end = bound_key(n, id, if upper { "lte" } else { "lt" })?
+    if include_upper || n.get("lt") is .Some(_) {
+        end = bound_key(n, id, if include_upper { "lte" } else { "lt" })?
         count += 1
     } else {
         // At most u32.MAX fields, numbered from zero.
@@ -87,8 +87,8 @@ priv fn interval(fields: NumericFields, n: std.json.DocNode) -> Interval fails {
     if std.bytes.cmp(start, end) == .Greater { fail reject("range_inverted") }
     // No value is a prefix of another. Appending a byte moves the
     // seek just past equality without skipping the next number.
-    if lower { start.push_byte(0) }
-    if upper { end.push_byte(0) }
+    if exclude_lower { start.push_byte(0) }
+    if include_upper { end.push_byte(0) }
     Interval { start: move start, end: move end }
 }
 
@@ -105,6 +105,16 @@ priv fn in_range(plan: Interval, key: [u8]) -> bool {
     std.bytes.cmp(key, plan.start) != .Less && std.bytes.cmp(key, plan.end) == .Less
 }
 
+// Check the frame of a key before using its postings. A full audit
+// also reconstructs the digits and exponent from the stored feature.
+priv fn numeric_key(key: [u8]) -> bool {
+    if key.len < 6 || key[0] != NUMBER { return false }
+    if key[5] == 1 { return key.len == 6 }
+    if key.len < 16 { return false }
+    let last = key[key.len - 1]
+    (key[5] == 0 && last == 255) || (key[5] == 2 && last == 0)
+}
+
 // Each list represents one value. Form the union before intersecting
 // with any other condition, even another condition on this same path.
 priv fn range_rows(seg: Segment, mask: [u8], plan: Interval, mut stats: RangeStats)
@@ -117,7 +127,7 @@ priv fn range_rows(seg: Segment, mask: [u8], plan: Interval, mut stats: RangeSta
         for i in first..end {
             let data = item(seg.terms, i)?
             let key = term_key(data)?
-            if key.len < 6 || key[0] != NUMBER || !in_range(plan, key) {
+            if !numeric_key(key) || !in_range(plan, key) {
                 fail reject("numeric_key")
             }
             stats.values += 1
