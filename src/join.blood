@@ -6,6 +6,8 @@ priv struct Plan {
     drive_right: bool
     pairs: bool
     return_driver: bool
+    feature_left: bool
+    feature_right: bool
     limit: u64
     distance: Threshold
 }
@@ -35,6 +37,22 @@ priv fn plan_join(n: std.json.DocNode, model: Option<DistanceModel>) -> Plan fai
         else if form.as_str() != .Some("pairs") { fail reject("result") }
         fields += 1
     }
+    let feature_left = false
+    let feature_right = false
+    if n.get("features") is .Some(roles) {
+        if !roles.is_array() || roles.len() == 0 { fail reject("features") }
+        let it = roles.elems()
+        while it.next(roles) is .Some(role) {
+            if role.as_str() == .Some("left") {
+                if feature_left || (!pairs && return_right) { fail reject("features") }
+                feature_left = true
+            } else if role.as_str() == .Some("right") {
+                if feature_right || (!pairs && !return_right) { fail reject("features") }
+                feature_right = true
+            } else { fail reject("features") }
+        }
+        fields += 1
+    }
     let limit: u64 = 100
     if n.get("limit") is .Some(value) {
         let .Some(k) = value.as_u64() else { fail reject("limit") }
@@ -42,7 +60,8 @@ priv fn plan_join(n: std.json.DocNode, model: Option<DistanceModel>) -> Plan fai
         fields += 1
     }
     if n.len() != fields { fail reject("join_member") }
-    Plan { self_join, drive_right, pairs, return_driver: drive_right == return_right, limit, distance }
+    Plan { self_join, drive_right, pairs, return_driver: drive_right == return_right,
+        feature_left, feature_right, limit, distance }
 }
 
 priv struct JoinSegment {
@@ -358,15 +377,16 @@ priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { 
     }
 }
 
-priv fn write_address(mut out: std.bytes.Bytes, mut doc: std.json.Doc, inv: Inventory,
-    parts: [JoinSegment], a: Address) fails { Rejection } {
-    write_match(mut out, mut doc, parts[a.index].seg, inv.entries[a.index].file.key, a.row)?
+priv fn write_address(mut out: std.bytes.Bytes, mut scratch: MatchScratch, inv: Inventory,
+    parts: [JoinSegment], a: Address, feature: bool)
+    needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+    write_match(mut out, mut scratch, parts[a.index].seg, inv.entries[a.index].file.key, a.row, feature)?
 }
 
 priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result: JoinResult)
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
     let out = std.bytes.Bytes.new()
-    let doc = std.json.Doc.new()
+    let scratch = match_scratch(plan.feature_left || plan.feature_right)
     let generation = inv.generation
     let total = result.total
     let stats = std.json.encode(result.stats)
@@ -377,9 +397,9 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
         for pair in ordered {
             if count > 0 { out.push_byte(',') }
             out.push_str("{\"left\":")
-            write_address(mut out, mut doc, inv, parts, pair.left)?
+            write_address(mut out, mut scratch, inv, parts, pair.left, plan.feature_left)?
             out.push_str(",\"right\":")
-            write_address(mut out, mut doc, inv, parts, pair.right)?
+            write_address(mut out, mut scratch, inv, parts, pair.right, plan.feature_right)?
             out.push_byte('}')
             count += 1
         }
@@ -393,7 +413,8 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
                     let row = k * 64 + pending.trailing_zeros()
                     pending = pending & (pending - 1)
                     if count > 0 { out.push_byte(',') }
-                    write_address(mut out, mut doc, inv, parts, Address { index: i, row })?
+                    write_address(mut out, mut scratch, inv, parts, Address { index: i, row },
+                        plan.feature_left || plan.feature_right)?
                     count += 1
                 }
             }

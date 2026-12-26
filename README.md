@@ -26,6 +26,7 @@ python3 tests/numeric.py ./sphere
 python3 tests/groups.py ./sphere
 python3 tests/conjunction.py ./sphere
 python3 tests/literal.py ./sphere
+python3 tests/features.py ./sphere
 python3 tests/recovery.py blood
 ```
 
@@ -100,6 +101,24 @@ input `ordinal`, a `segment` key, a zero-based local `row` and the feature's
 `id` if present. Ordinals continue across adds and
 count rejections. They do not change when rows are deleted or segments are
 merged. A feature identifier need not be unique.
+
+To get the complete GeoJSON Feature with each match, set `features` to
+true in a directory `query` or `verify` request.
+
+```sh
+echo '{"path":["amenity"],"eq":"school","features":true,"limit":2}' |
+    ./sphere db places query
+```
+
+The match keeps its address, ordinal and optional identifier and adds
+a `feature` member. Its value is the same Feature as in a live dump of
+that generation. The reader omits line breaks between JSON tokens to
+keep each response on one line. Escaped characters in strings are
+unchanged. Set `features` to false or omit it for the usual response.
+
+The limit counts matches, not bytes. Selection counts exclude the work
+of reconstructing Features for output. The program writes large responses
+in parts. Check the exit status. An error can leave an incomplete line.
 
 ```sh
 echo '[1]' | ./sphere db places delete
@@ -519,6 +538,17 @@ When `right` is omitted, either choice returns every row with a partner,
 including rows that only appear second in a pair. The default `limit` is
 100. Set it to zero for the exact `total` without the list.
 
+To include Features, name the sides in a nonempty `features` list on
+the join itself. For example, add `"features": ["left"]` to the school
+join above. Each pair then includes the school under `left.feature`.
+A school with three matching buildings appears three times. To get
+each school once, also set `"result": "left"`.
+
+For pairs, including pairs from a self join, ask for `["left"]`,
+`["right"]` or both in either order. For distinct rows name only
+the side you return, even on a self join where the two sets are the
+same. Do not repeat a side. Omit the list for the usual response.
+
 The driving side searches the cell index on the other side once per driving
 feature. Set `drive` to `left` (the default) or `right` to compare costs.
 This does not change the roles or order of the results.
@@ -599,7 +629,9 @@ with an unfinished add.
 Use a local POSIX filesystem. The lock files must be writable even for
 queries. Cooperating writers take turns. An open reader pins the inventory
 until it has mapped every segment and mask. Collection waits for this step.
-Existing mappings survive removal of the files.
+Existing mappings survive removal of the files. A slow reader holds
+no pin while writing results, but its mappings can delay the release
+of disk space until the response is finished.
 
 `CURRENT` names one complete generation. Do not edit the files, infer a
 generation from their names or replace the lock files. Open checks lengths,

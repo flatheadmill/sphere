@@ -135,11 +135,34 @@ priv fn write_pair(mut out: std.bytes.Bytes, v: Position) {
     out.push_byte(']')
 }
 
-priv fn write_line(mut out: std.bytes.Bytes, g: Geometry, a: u64, b: u64, closed: bool) {
+priv const OUTPUT_CHUNK: u64 = 65536
+
+priv fn flush_chunk(mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() >= OUTPUT_CHUNK {
+        std.sys.Stdio.write_out(out)?
+        out.clear()
+    }
+}
+
+priv fn write_fragment(mut out: std.bytes.Bytes, data: [u8])
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    flush_chunk(mut out)?
+    let start: u64 = 0
+    while start < data.len {
+        let end = std.num.min(start + OUTPUT_CHUNK - out.len(), data.len)
+        out.push_bytes(data[start..end])
+        flush_chunk(mut out)?
+        start = end
+    }
+}
+
+priv fn write_line(mut out: std.bytes.Bytes, g: Geometry, a: u64, b: u64, closed: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
     out.push_byte('[')
     for i in a..b {
         if i > a { out.push_byte(',') }
         write_pair(mut out, g.vertices[i])
+        flush_chunk(mut out)?
     }
     if closed {
         out.push_byte(',')
@@ -148,26 +171,39 @@ priv fn write_line(mut out: std.bytes.Bytes, g: Geometry, a: u64, b: u64, closed
     out.push_byte(']')
 }
 
-priv fn reconstruct(mut out: std.bytes.Bytes, env: [u8], g: Geometry) {
-    out.push_byte(30)
-    out.push_bytes(env[0..env.len - 1])
+priv fn reconstruct(mut out: std.bytes.Bytes, env: [u8], g: Geometry, single_line: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let prefix = env[0..env.len - 1]
+    let start: u64 = 0
+    if single_line {
+        // The envelope has passed the JSON parser. A literal carriage
+        // return or line feed can only be whitespace outside a string.
+        for i in 0..prefix.len {
+            if prefix[i] == 10 || prefix[i] == 13 {
+                write_fragment(mut out, prefix[start..i])?
+                start = i + 1
+            }
+        }
+    }
+    write_fragment(mut out, prefix[start..prefix.len])?
     out.push_str(",\"geometry\":{\"type\":")
     if g.kind == POINT {
         out.push_str("\"Point\",\"coordinates\":")
         write_pair(mut out, g.vertices[0])
     } else if g.kind == LINE {
         out.push_str("\"LineString\",\"coordinates\":")
-        write_line(mut out, g, 0, g.vertices.len(), false)
+        write_line(mut out, g, 0, g.vertices.len(), false)?
     } else {
         out.push_str("\"MultiPolygon\",\"coordinates\":[[")
         for i in 0..g.rings.len() {
             let r = g.rings[i]
             if i > 0 { out.push_str(if r.shell { "],[" } else { "," }) }
-            write_line(mut out, g, r.start, r.end, true)
+            write_line(mut out, g, r.start, r.end, true)?
         }
         out.push_str("]]")
     }
-    out.push_str("}}\n")
+    out.push_str("}}")
+    flush_chunk(mut out)?
 }
 
 test "a finer ordinate selects binary64 for the whole record" {

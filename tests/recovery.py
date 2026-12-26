@@ -32,11 +32,13 @@ def build():
                        env=dict(os.environ, BLOOD_DB=str(work.parent / "db")))
 
 
-def launch(args, **extra):
+def launch(args, payload=None, **extra):
     p = subprocess.Popen([work / "sphere", *args], cwd=work,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, env=dict(os.environ, **extra))
-    if args[-1] == "join":
+    if payload is not None:
+        p.stdin.write(json.dumps(payload).encode())
+    elif args[-1] == "join":
         p.stdin.write(b'{"left":{"path":["key"],"eq":1},"relation":"intersects"}')
     else:
         p.stdin.write(b"[2,3]" if args[-1] == "delete" else request)
@@ -63,11 +65,11 @@ def check(expected, physical):
 
 
 @contextlib.contextmanager
-def paused(phase, *args):
+def paused(phase, *args, payload=None):
     # The test layer signals immediately before taking this lock.
     with (work / ".gate.lock").open("a") as gate:
         fcntl.flock(gate, fcntl.LOCK_EX)
-        p = launch(args, STOP_AT=phase, GATE="gate")
+        p = launch(args, payload=payload, STOP_AT=phase, GATE="gate")
         try:
             assert select.select([p.stderr], [], [], 10)[0], phase
             assert p.stderr.readline().strip() == phase.encode(), (phase, p.args)
@@ -189,7 +191,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for phase in ["opening", "mapped"]:
         directory = "reader-" + phase
         seed()
-        with paused(phase, "db", directory, "verify") as reader:
+        query = dict(center=[0, 0], radians=math.pi, features=True)
+        with paused(phase, "db", directory, "verify", payload=query) as reader:
             db(*delete)
             db(*merge)
             gc = launch(("db", directory, "gc", "apply"))
@@ -197,7 +200,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 blocked(gc)
             else:
                 assert finish(gc)["unreferenced"]
-        assert finish(reader)["total"] == 4
+        original = finish(reader)
+        assert original["total"] == 4
+        assert [m["feature"]["geometry"]["coordinates"] for m in original["matches"]] == [[1, 2]] * 4
         if phase == "opening":
             assert finish(gc)["unreferenced"]
         check([1, 4], 2)
@@ -206,12 +211,16 @@ with tempfile.TemporaryDirectory() as tmp:
     source = work / "input"
     source.write_bytes(source.read_bytes().replace(b'"properties":null', b'"properties":{"key":1}'))
     seed()
-    with paused("mapped", "db", directory, "join") as reader:
+    join = dict(left=dict(path=["key"], eq=1), relation="intersects", features=["left", "right"])
+    with paused("mapped", "db", directory, "join", payload=join) as reader:
         db(*delete)
         db(*merge)
         assert db("gc", "apply")["unreferenced"]
     original = finish(reader)
     assert original["generation"] == 2 and original["total"] == 6
+    for pair in original["matches"]:
+        for role in ["left", "right"]:
+            assert pair[role]["feature"]["properties"] == {"key": 1}
     current = db("join")
     assert current["generation"] == 4 and current["total"] == 1
     print("recovery checks passed")

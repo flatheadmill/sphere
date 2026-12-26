@@ -309,11 +309,9 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
         let env = item(seg.envelopes, row)?
         read_envelope(mut doc, env)?
         if dump {
-            reconstruct(mut out, env, g)
-            if out.len() >= 65536 {
-                std.sys.Stdio.write_out(out)?
-                out.clear()
-            }
+            out.push_byte(30)
+            reconstruct(mut out, env, g, false)?
+            out.push_byte('\n')
         } else {
             topology(g)?
             property_keys(mut keys, doc.root(), fields)?

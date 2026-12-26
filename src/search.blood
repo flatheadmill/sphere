@@ -212,7 +212,13 @@ priv fn verify(seg: Segment, q: Cap, key: [u8], spatial: Bits, keep: Bits, hits:
 priv struct Request {
     q: Cap
     key: std.bytes.Bytes
+    output: QueryOutput
+}
+
+@derive(Copy, Default)
+priv struct QueryOutput {
     limit: u64
+    features: bool
 }
 
 @derive(std.Json, Copy)
@@ -256,7 +262,24 @@ priv fn query_cap(request: std.json.DocNode) -> Cap fails { Rejection } {
     cap(pair(center)?.p, radius)?
 }
 
-priv fn parse_query(request: std.json.DocNode, numbers: PropertyFields)
+priv fn query_output(request: std.json.DocNode, directory: bool, mut fields: u64)
+    -> QueryOutput fails { Rejection } {
+    let limit: u64 = 100
+    if request.get("limit") is .Some(n) {
+        let .Some(count) = n.as_u64() else { fail reject("limit") }
+        limit = count
+        fields += 1
+    }
+    let features = false
+    if directory && request.get("features") is .Some(value) {
+        let .Some(include) = value.as_bool() else { fail reject("features") }
+        features = include
+        fields += 1
+    }
+    QueryOutput { limit, features }
+}
+
+priv fn parse_query(request: std.json.DocNode, numbers: PropertyFields, directory: bool)
     -> Request fails { Rejection } {
     unique_keys(request)?
     let q = query_cap(request)?
@@ -266,15 +289,10 @@ priv fn parse_query(request: std.json.DocNode, numbers: PropertyFields)
         condition(mut key, request, path_keys, numbers)?
         fields += 2
     }
-    let limit: u64 = 100
-    if request.get("limit") is .Some(n) {
-        let .Some(count) = n.as_u64() else { fail reject("limit") }
-        limit = count
-        fields += 1
-    }
+    let output = query_output(request, directory, mut fields)?
     if fields != request.len() { fail reject("query_member") }
 
-    Request { q, key: move key, limit }
+    Request { q, key: move key, output }
 }
 
 priv fn search(seg: Segment, spec: Request, compare: bool, fields: PropertyFields, mask: [u8],
@@ -322,8 +340,8 @@ priv fn search(seg: Segment, spec: Request, compare: bool, fields: PropertyField
 
 priv fn query(seg: Segment, request: std.json.DocNode, compare: bool, fields: PropertyFields)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
-    let spec = parse_query(request, fields)?
-    let found = search(seg, spec, compare, fields, "", 0, spec.limit)?
+    let spec = parse_query(request, fields, false)?
+    let found = search(seg, spec, compare, fields, "", 0, spec.output.limit)?
     let total = found.stats.total
     let count = found.stats.candidates
     let tested = found.stats.refined

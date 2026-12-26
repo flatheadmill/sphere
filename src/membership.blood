@@ -75,7 +75,7 @@ priv struct Selector {
     text: Option<TextPlan>
     scopes: Vec<Scope>
     window: Window
-    limit: u64
+    output: QueryOutput
 }
 
 @derive(Default)
@@ -153,22 +153,18 @@ priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, qu
         count += 1
     }
     if count == 0 { fail reject("condition") }
-    let limit: u64 = 100
+    let output: QueryOutput = std.Default.default()
     if query {
         if n.get("center") is .Some(_) {
             let q = query_cap(n)?
             if q.radians < PI { window = .Cap { cap: q } }
             count += 2
         }
-        if n.get("limit") is .Some(k) {
-            let .Some(v) = k.as_u64() else { fail reject("limit") }
-            limit = v
-            count += 1
-        }
+        output = query_output(n, true, mut count)?
     }
     if n.len() != count { fail reject(if query { "query_member" } else { "condition" }) }
     Selector { exact: move exact, ranges: move ranges, exact_list, single_range,
-        text: move text, scopes: move scopes, window: move window, limit }
+        text: move text, scopes: move scopes, window: move window, output }
 }
 
 // A stored token may satisfy several distinct query tokens.
@@ -489,10 +485,11 @@ priv fn write_selection_stats(mut out: std.bytes.Bytes, stats: SelectionStats, p
     }
 }
 
-priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection, limit: u64)
+priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection, output: QueryOutput)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
     let out = std.bytes.Bytes.new()
-    let doc = std.json.Doc.new()
+    let scratch = match_scratch(output.features)
+    let limit = output.limit
     let generation = inv.generation
     let total: u64 = 0
     for rows in selected.rows { total += count_rows(rows) }
@@ -510,7 +507,7 @@ priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection
                 let row = k * 64 + pending.trailing_zeros()
                 pending = pending & (pending - 1)
                 if count > 0 { out.push_byte(',') }
-                write_match(mut out, mut doc, seg, inv.entries[i].file.key, row)?
+                write_match(mut out, mut scratch, seg, inv.entries[i].file.key, row, output.features)?
                 count += 1
             }
         }

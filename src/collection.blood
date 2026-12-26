@@ -13,14 +13,36 @@ priv fn mask_for(maps: [std.ReadMap], i: u64) -> [u8] from { maps } {
     if data.len == 0 { data } else { data[32..data.len] }
 }
 
-priv fn write_match(mut out: std.bytes.Bytes, mut doc: std.json.Doc, seg: Segment, key: u64, row: u64)
-    fails { Rejection } {
+priv struct MatchScratch {
+    doc: std.json.Doc
+    geometry: Geometry
+    decoded: Option<(u64, u64)>
+    streaming: bool
+}
+
+priv fn match_scratch(streaming: bool) -> MatchScratch {
+    MatchScratch { doc: std.json.Doc.new(), geometry: empty_geometry(), decoded: .None, streaming }
+}
+
+priv fn write_match(mut out: std.bytes.Bytes, mut scratch: MatchScratch, seg: Segment,
+    key: u64, row: u64, feature: bool) needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+    let env = item(seg.envelopes, row)?
+    read_envelope(mut scratch.doc, env)?
+    // Pairs in a run can ask for the same geometry many times.
+    if feature && scratch.decoded != .Some((key, row)) {
+        decode_geometry(mut scratch.geometry, item(seg.geometry, row)?, false)?
+        scratch.decoded = .Some((key, row))
+    }
     let ordinal = word(seg.ordinals, 8 * row)
     out.push_str("{\"segment\":$key,\"row\":$row,\"ordinal\":$ordinal")
-    read_envelope(mut doc, item(seg.envelopes, row)?)?
-    if doc.root().get("id") is .Some(id) {
+    if scratch.doc.root().get("id") is .Some(id) {
         out.push_str(",\"id\":")
-        out.push_bytes(id.raw_bytes())
+        if scratch.streaming { write_fragment(mut out, id.raw_bytes())? }
+        else { out.push_bytes(id.raw_bytes()) }
+    }
+    if feature {
+        out.push_str(",\"feature\":")
+        reconstruct(mut out, env, scratch.geometry, true)?
     }
     out.push_byte('}')
 }
@@ -35,28 +57,37 @@ priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.
         unique_keys(request)?
         let plan = selector(inv, request, fields, true)?
         let selected = select_rows(inv, maps, plan, compare)?
-        write_selection(inv, maps, selected, plan.limit)?
+        write_selection(inv, maps, selected, plan.output)?
         return
     }
-    let spec = parse_query(request, fields)?
-    let doc = std.json.Doc.new()
+    // Finish the search and any verification before writing the first
+    // match. The row lists together hold at most the requested limit.
+    let spec = parse_query(request, fields, true)?
+    let rows: Vec<Vec<u64>> = []
     let total: u64 = 0
-    let out = std.bytes.Bytes.new()
     let stats: Vec<Stats> = []
-    let generation = inv.generation
-    out.push_str("{\"generation\":$generation,\"matches\":[")
-    let first = true
     for i in 0..inv.entries.len() {
         let seg = member(maps, i)?
         let key = inv.entries[i].file.key
-        let limit = if total < spec.limit { spec.limit - total } else { 0u64 }
+        let limit = if total < spec.output.limit { spec.output.limit - total } else { 0u64 }
         let found = search(seg, spec, compare, fields, mask_for(maps, i), key, limit)?
         total += found.stats.total
         stats.push(found.stats)
-        for row in found.rows {
+        rows.push(move found.rows)
+    }
+    let scratch = match_scratch(spec.output.features)
+    let out = std.bytes.Bytes.new()
+    let generation = inv.generation
+    out.push_str("{\"generation\":$generation,\"matches\":[")
+    let first = true
+    for i in 0..rows.len() {
+        if rows[i].len() == 0 { continue }
+        let seg = member(maps, i)?
+        let key = inv.entries[i].file.key
+        for row in rows[i] {
             if !first { out.push_byte(',') }
             first = false
-            write_match(mut out, mut doc, seg, key, row)?
+            write_match(mut out, mut scratch, seg, key, row, spec.output.features)?
         }
     }
     out.push_str("],\"total\":$total,\"segments\":")
