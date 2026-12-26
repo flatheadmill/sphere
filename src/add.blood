@@ -82,13 +82,18 @@ priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
     let fd = std.sys.Fs.open(filename(dir, inv.directory, key), .CreateNew)?
     defer std.sys.Fs.close(move fd)?
     let h = std.hash.Xxh64.new(0)
-    std.sys.Fs.write_all(fd, "SPHREJ01")?
-    h.update("SPHREJ01")
-    let len: u64 = 8
+    let source = std.hash.Xxh64.new(0)
+    let header = std.bytes.Bytes.new()
+    header.push_str("SPHREJ01")
+    header.push_u64_le(key)
+    std.sys.Fs.write_all(fd, header)?
+    h.update(header)
+    let len = header.len()
     let at: u64 = 0
     while at < data.len {
         let base = inv.records
         let b = build_batch(data, at, base, r.batch, r.budget, E7, ANCHOR, true, false)?
+        source.update(data[at..b.next])
         at = b.next
         let accepted = b.counts[1] + b.counts[2] + b.counts[3]
         inv.records += accepted + b.counts[0]
@@ -108,8 +113,23 @@ priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
             inv.entries.push(move entry)
         }
     }
+    r.digest = source.finish()
+    let stamp = h.finish()
+    let trailer = std.bytes.Bytes.new()
+    trailer.push_u64_le(stamp)
+    std.sys.Fs.write_all(fd, trailer)?
     std.sys.Fs.sync(fd, .Stable)?
-    r.log = Artifact { key, bytes: len, stamp: h.finish() }
+    r.log = Artifact { key, bytes: len + 8, stamp }
+}
+
+// An ordinary open checks identity and length without reading every
+// rejection. Only audit and replay need the body.
+priv fn validate_log(log: Artifact, buf: [u8], audit: bool) fails { Rejection } {
+    if buf.len < 24 || std.bytes.cmp(buf[0..8], "SPHREJ01") != .Equal ||
+        word(buf, 8) != log.key || word(buf, buf.len - 8) != log.stamp ||
+        (audit && std.hash.xxh64(buf[0..buf.len - 8], 0) != log.stamp) {
+        fail reject("receipt_checksum")
+    }
 }
 
 priv fn report_add(dir: str, db: u64, r: Receipt)
@@ -117,8 +137,8 @@ priv fn report_add(dir: str, db: u64, r: Receipt)
     let log = map_file(filename(dir, db, r.log.key), r.log.bytes)?
     defer std.ReadMap.close(move log)?
     let buf = log.view_of()
-    if buf.len < 8 || std.hash.xxh64(buf, 0) != r.log.stamp { fail reject("receipt_checksum") }
-    if buf.len > 8 { std.sys.Stdio.write_err_bytes(buf[8..buf.len])? }
+    validate_log(r.log, buf, true)?
+    if buf.len > 24 { std.sys.Stdio.write_err_bytes(buf[16..buf.len - 8])? }
     std.sys.Stdio.write_out(std.json.encode(r))?
     std.sys.Stdio.write_out("\n")?
 }
@@ -134,10 +154,9 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>)
     let input = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[3]))?
     defer std.ReadMap.close(move input)?
     let data = input.view_of()
-    let digest = std.hash.xxh64(data, 0)
     for r in inv.receipts {
         if r.token == args[4] {
-            if r.bytes != data.len || r.digest != digest || r.batch != batch || r.budget != budget {
+            if r.bytes != data.len || r.digest != std.hash.xxh64(data, 0) || r.batch != batch || r.budget != budget {
                 fail reject("token_conflict")
             }
             report_add(dir, inv.directory, r)?
@@ -145,7 +164,7 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>)
         }
     }
     let r = Receipt {
-        token: args[4].clone(), bytes: data.len, digest, batch, budget, base: inv.records,
+        token: args[4].clone(), bytes: data.len, digest: 0, batch, budget, base: inv.records,
         records: 0, points: 0, lines: 0, areas: 0, rejected: 0, log: absent()
     }
     partition(dir, mut inv, mut r, data)?

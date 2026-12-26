@@ -118,6 +118,14 @@ with tempfile.TemporaryDirectory() as tmp:
         reject("gc", "apply")
         assert set(directory.iterdir()) == names
         path.write_bytes(saved)
+    # A rejection log is not scanned for a query. Replay and audit
+    # must check its body before reporting it.
+    saved = log.read_bytes()
+    log.write_bytes(saved[:16] + b"!" + saved[17:])
+    assert db("query", request=world)["total"] == 3
+    reject("audit")
+    reject("add", source, "one", 2)
+    log.write_bytes(saved)
     saved = files[-1].read_bytes()
     files[-1].write_bytes(saved[:200] + bytes([saved[200] ^ 1]) + saved[201:])
     reject("audit")
@@ -170,4 +178,35 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run("db", directory, "dump").stdout == before
     assert db("verify", request=dict(world, path=["shared"], eq=True))["total"] == 310 - len(deleted)
     db("audit")
+
+    # Input ordinals include batches with no accepted features, even
+    # at the end of the last input. A later add starts after the gap.
+    directory = Path(tmp) / "holes"
+    nonce = json.loads(run("init", directory).stdout)["directory"]
+    source.write_bytes(point(1) + bad + point(2) + bad)
+    db("add", source, "holes", 1)
+    assert db("delete", request=[2, 4])["deleted"] == 0
+    left, right = [artifact(e["file"]) for e in db("inspect")["entries"]]
+    x, y = left.read_bytes(), right.read_bytes()
+    assert len(x) == len(y)
+    left.write_bytes(y)
+    right.write_bytes(x)
+    reject("query", request=world)
+    left.write_bytes(x)
+    right.write_bytes(y)
+    db("merge")
+    assert db("inspect")["entries"][0]["end"] == 4
+    assert db("add", source, "holes-again", 1)["base"] == 4
+    check([1, 3, 5, 7])
+
+    # A prefix and a multibyte suffix must compare in byte order in
+    # both the single segment sorter and the merge heap.
+    values = ["a", "ab", "a\u00ff", "a\u0080", "\u03bb", "a", "ab", "a\u0080"]
+    source.write_bytes(b"".join(point(1).replace(b'"which": 1',
+                             b'"which": ' + json.dumps(v).encode()) for v in values))
+    db("add", source, "strings", 2)
+    db("merge")
+    db("audit")
+    for v in set(values):
+        assert db("verify", request=dict(world, path=["which"], eq=v))["total"] == values.count(v)
     print("lifecycle checks passed")

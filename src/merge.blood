@@ -180,6 +180,8 @@ priv fn merge_segments(dir: str, mut inv: Inventory, maps: [std.ReadMap], args: 
     if rows > 0xffffffff { fail reject("too_many_rows") }
     let changed = end > start && (end - start > 1 || inv.entries[start].deleted > 0)
     if changed {
+        // Check the selected bodies before copying or discarding rows.
+        for i in start..end { let _ = open_segment(maps[2 * i].view_of(), true)? }
         let next = start
         if rows != 0 {
             let base = if start == 0 { 0u64 } else { inv.entries[start].base }

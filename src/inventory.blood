@@ -224,7 +224,7 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, aud
     for r in inv.receipts {
         let log = map_file(filename(dir, inv.directory, r.log.key), r.log.bytes)?
         defer std.ReadMap.close(move log)?
-        if std.hash.xxh64(log.view_of(), 0) != r.log.stamp { fail reject("receipt_checksum") }
+        validate_log(r.log, log.view_of(), audit)?
     }
     for e in inv.entries {
         maps.push(map_file(filename(dir, inv.directory, e.file.key), e.file.bytes)?)
@@ -293,7 +293,7 @@ priv fn mutate(dir: str, args: Vec<str>)
     let inv = current(dir)?
     let maps: Vec<std.ReadMap> = Vec.new()
     defer close_maps(move maps)
-    inventory_maps(dir, inv, mut maps, args[2] == "merge")?
+    inventory_maps(dir, inv, mut maps, false)?
     if args[2] == "delete" && args.len() == 3 {
         delete_rows(dir, mut inv, maps.view_of())?
     } else if args[2] == "merge" {
