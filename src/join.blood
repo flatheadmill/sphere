@@ -64,6 +64,7 @@ priv struct JoinSegment {
     drivers: Bits
     probes: Bits
     probe_count: u64
+    prefix: Vec<u32>
 }
 
 @derive(Default, std.Json)
@@ -199,10 +200,12 @@ priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment, 
 
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
     mut cache: ProbeCache, mut ranges: Vec<CellRange>, mut result: JoinResult) fails { Rejection } {
-    let cap = Probe { center: a.geometry.vertices[0].p, chord: a.extent }
     for j in 0..parts.len {
         if parts[j].probe_count == 0 { continue }
         if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
+        let cap = Probe {
+            center: a.geometry.vertices[0].p, chord: a.extent, prefix: parts[j].prefix.view_of()
+        }
         cell_ranges(parts[j].seg, cap, mut ranges)?
         result.stats.ranges += ranges.len()
         // Anchor postings occur once per row and the ranges are disjoint.
@@ -301,6 +304,21 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
     std.sys.Stdio.write_out(out)?
 }
 
+// In cell order, equal prefix counts at the ends of a range mean
+// that no live row in it satisfies the probed condition.
+priv fn eligible_prefix(seg: Segment, probes: Bits) -> Vec<u32> fails { Rejection } {
+    let prefix: Vec<u32> = Vec.with_capacity(seg.rows + 1)
+    let count: u32 = 0
+    prefix.push(count)
+    for i in 0..seg.rows {
+        let row = std.bytes.load_u32_le(seg.cells, i * 12 + 8).to_u64()
+        if row >= seg.rows { fail reject("posting_row") }
+        if has(probes, row) { count += 1 }
+        prefix.push(count)
+    }
+    move prefix
+}
+
 priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode)
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
     let (plan, drivers, probes) = plan_join(request)?
@@ -320,7 +338,10 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
         result.stats.probe_rows += probe_count
         if !plan.pairs { result.rows.push(bits(seg.rows)) }
         result.seen.push(bits(seg.rows))
-        parts.push(JoinSegment { seg: move seg, mask, drivers: move left, probes: move right, probe_count })
+        let prefix: Vec<u32> = if probe_count == 0 { [] } else { eligible_prefix(seg, right)? }
+        parts.push(JoinSegment {
+            seg: move seg, mask, drivers: move left, probes: move right, probe_count, prefix: move prefix
+        })
     }
     drive(parts.view_of(), plan, mut result)?
     result.stats.ns = std.perf.now_ns() - started

@@ -66,12 +66,14 @@ priv struct CellRange {
 priv struct Probe {
     center: V
     chord: f64
+    prefix: [u32]
 }
 
 // Each nonempty range is emitted once. The split excludes the parent
 // postings from all four child ranges.
 priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges: Vec<CellRange>) {
     if start == end { return }
+    if q.prefix.len > 0 && q.prefix[start] == q.prefix[end] { return }
     // The quadratic face projection has slope at most 8/3. Normalizing
     // cannot increase distance on a face. Half the diagonal in ST times
     // that slope is less than twice the width. An anchor can reach a
@@ -91,7 +93,9 @@ priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges:
     // The cell itself falls between the second and third children.
     let left = lower(seg.cells, start, end, c.id)
     let right = lower(seg.cells, left, end, c.id + 1)
-    if left < right { ranges.push(CellRange { start: left, end: right }) }
+    if left < right && (q.prefix.len == 0 || q.prefix[left] != q.prefix[right]) {
+        ranges.push(CellRange { start: left, end: right })
+    }
     let first = lower(seg.cells, start, left, c.id - (c.step >> 1))
     let last = lower(seg.cells, right, end, c.id + (c.step >> 1))
     visit(seg, q, child(c, 0), start, first, mut ranges)
@@ -121,7 +125,7 @@ priv fn cell_ranges(seg: Segment, q: Probe, mut ranges: Vec<CellRange>) fails { 
 
 priv fn candidates(seg: Segment, q: Cap) -> Bits fails { Rejection } {
     let ranges: Vec<CellRange> = []
-    cell_ranges(seg, Probe { center: q.center, chord: q.chord }, mut ranges)?
+    cell_ranges(seg, Probe { center: q.center, chord: q.chord, prefix: [] }, mut ranges)?
     let found = bits(seg.rows)
     for r in ranges {
         for i in r.start..r.end {
