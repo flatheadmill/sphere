@@ -88,9 +88,10 @@ priv fn completed(inv: Inventory, c: Checkpoint) -> bool fails { Rejection } {
     for old in inv.receipts {
         if old.token == r.token { fail reject("checkpoint_token") }
     }
+    let overhead: u64 = if c.offset == r.bytes { 24 } else { 16 }
     if r.rejected == 0 {
         if r.log != absent() { fail reject("checkpoint_log") }
-    } else if r.log.key <= inv.serial || r.log.key >= c.serial || r.log.bytes <= 16 {
+    } else if r.log.key <= inv.serial || r.log.key >= c.serial || r.log.bytes <= overhead {
         fail reject("checkpoint_log")
     }
     let rows: u64 = 0

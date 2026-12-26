@@ -283,6 +283,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert db("inspect") == old
     for op in [("merge",), ("delete",), ("add", "base", "original"), ("add", "base", "different")]:
         assert b"add_active" in db(*op, ok=False)
+    for op in [("abort",), ("gc", "unexpected")]:
+        assert b"usage" in db(*op, ok=False)
     for op in [("abort", "wrong"), (*staged[:-1], "3"), (*staged, "1000")]:
         assert b"token_conflict" in db(*op, ok=False)
 

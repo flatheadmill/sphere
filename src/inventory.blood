@@ -335,9 +335,11 @@ priv fn mutate(dir: str, args: Vec<str>)
     let pending = active_add(dir, inv)?
     if args[2] == "add" {
         add_input(dir, mut inv, args, move pending)?
-    } else if args[2] == "abort" && args.len() == 4 {
+    } else if args[2] == "abort" {
+        if args.len() != 4 { fail reject("usage") }
         abort_add(dir, inv, pending, args[3])?
-    } else if args[2] == "gc" && (args.len() == 3 || (args.len() == 4 && args[3] == "apply")) {
+    } else if args[2] == "gc" {
+        if args.len() != 3 && !(args.len() == 4 && args[3] == "apply") { fail reject("usage") }
         collect_files(dir, inv, pending, args.len() == 4)?
     } else if pending is .Some(_) {
         fail reject("add_active")
