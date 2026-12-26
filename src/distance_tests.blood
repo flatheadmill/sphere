@@ -1,0 +1,83 @@
+namespace sphere
+
+priv fn sample(points: [V]) -> Shape {
+    let s = shape()
+    s.geometry.kind = if points.len == 1 { POINT } else { LINE }
+    for p in points {
+        s.geometry.vertices.push(Position { lon: 0.0, lat: 0.0, p })
+    }
+    prepare(mut s)
+    move s
+}
+
+priv fn adjacent(a: Shape, b: Shape, d: f64) -> bool {
+    let stats: JoinStats = std.Default.default()
+    let less = angular_threshold(std.f64.from_bits(d.to_bits() - 1))
+    let more = angular_threshold(std.f64.from_bits(d.to_bits() + 1))
+    !compare_shapes(mut stats, a, b, less) && !compare_shapes(mut stats, b, a, less) &&
+        compare_shapes(mut stats, a, b, angular_threshold(d)) &&
+        compare_shapes(mut stats, b, a, angular_threshold(d)) &&
+        compare_shapes(mut stats, a, b, more) && compare_shapes(mut stats, b, a, more)
+}
+
+test "the angle retains a hemisphere and the last step to pi" {
+    let a = position(0.0, 0.0)?.p
+    let b = position(180.0, 0.0)?.p
+    let c = position(179.99999999, 0.0)?.p
+    assert std.f64.atan2(1.0, 0.0) == PI * 0.5
+    assert point_angle(a, b) == PI
+    assert point_angle(a, c) < PI && angular_threshold(point_angle(a, c)).chord == 2.0
+    assert adjacent(sample([a]), sample([c]), point_angle(a, c))
+    assert adjacent(sample([a]), sample([b]), PI)
+    let p = V { x: 0.6, y: 0.8, z: 0.0 }
+    let q = V { x: 0.8, y: -0.6, z: 0.0 }
+    assert adjacent(sample([p]), sample([q]), PI * 0.5)
+    assert adjacent(sample([a, position(0.0000001, 0.0)?.p]),
+        sample([position(0.0, 90.0)?.p]), PI * 0.5)
+}
+
+test "the nearest point moves from the endpoint to the arc interior" {
+    for lon in [0.0f64, 45.0, 179.9999999] {
+        let a = position(lon, 0.0)?.p
+        let b = position(if lon > 179.0 { -179.0 } else { lon + 1.0 }, 0.0)?.p
+        let edge = sample([a, b])
+        for offset in [-0.0000001f64, 0.0, 0.0000001] {
+            let x = position(lon + offset, 0.0000001)?.p
+            let d = point_angle(a, x)
+            if offset > 0.0 {
+                let n = twice_normal(a, b)
+                d = interior_angle(a, b, x, dot(n, n).sqrt(), unit(n))
+            }
+            assert adjacent(sample([x]), edge, d)
+        }
+        // Admission rejects a collapsed edge. Its endpoints alone
+        // nevertheless give the correct distance in the calculation.
+        let x = position(lon, 1.0)?.p
+        assert adjacent(sample([x]), sample([a, a]), point_angle(x, a))
+    }
+}
+
+test "a small height above a tilted arc survives cancellation" {
+    let a = V { x: 1.0, y: 0.0, z: 0.0 }
+    let b = unit(V { x: 1.0, y: 1.0, z: 1.0 })
+    let x = unit(V { x: 3.0, y: 1.0, z: 1.0 + 5e-12 })
+    let n = twice_normal(a, b)
+    let d = interior_angle(a, b, x, dot(n, n).sqrt(), unit(n))
+    // The plane is y = z. At this scale sine rounds to the angle.
+    let expected = (x.z - x.y) / 2.0f64.sqrt()
+    assert (d - expected).abs() < 1e-27
+    assert adjacent(sample([x]), sample([a, b]), d)
+    assert adjacent(sample([x]), sample([b, a]), d)
+}
+
+test "a short edge still has an interior" {
+    let a = position(45.0, 33.0)?.p
+    let b = position(45.0000001, 33.0000001)?.p
+    let n = twice_normal(a, b)
+    for h in [1e-12f64, 1e-6] {
+        let x = unit(add(unit(add(a, b)), scale(unit(n), h)))
+        let d = interior_angle(a, b, x, dot(n, n).sqrt(), unit(n))
+        assert (d - h).abs() < 1e-15
+        assert adjacent(sample([x]), sample([a, b]), d)
+    }
+}

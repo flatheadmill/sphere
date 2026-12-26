@@ -1,0 +1,101 @@
+namespace sphere
+
+@derive(Copy, Default)
+priv struct Threshold {
+    radians: f64
+    chord: f64
+}
+
+priv fn threshold(n: std.json.DocNode, distance: Option<DistanceModel>) -> Threshold
+    fails { Rejection } {
+    if n.len() != 2 { fail reject("distance") }
+    let .Some(value) = n.get("value") else { fail reject("distance") }
+    let .Some(units) = n.get("unit") else { fail reject("distance") }
+    let .Some(u) = units.as_str() else { fail reject("distance_unit") }
+    let .Some(x) = value.as_f64() else { fail reject("distance_value") }
+    if !x.is_finite() || x < 0.0 { fail reject("distance_value") }
+    if x == 0.0 {
+        for c in value.raw_bytes() {
+            if c == 'e' || c == 'E' { break }
+            if c >= '1' && c <= '9' { fail reject("distance_underflow") }
+        }
+    }
+    let angle = x
+    if u == "deg" { angle *= RAD }
+    else if u != "rad" {
+        let metres = if u == "m" { x } else if u == "km" { x * 1000.0 }
+            else if u == "ft" { x * 0.3048 } else { fail reject("distance_unit") }
+        let .Some(model) = distance else { fail reject("distance_unconfigured") }
+        angle = metres / model.radius_metres
+    }
+    if !angle.is_finite() { fail reject("distance_overflow") }
+    if x > 0.0 && angle == 0.0 { fail reject("distance_underflow") }
+    angular_threshold(angle)
+}
+
+priv fn angular_threshold(angle: f64) -> Threshold {
+    let radians = angle.min(PI)
+    let (s, _) = std.f64.sin_cos(radians * 0.5)
+    Threshold { radians, chord: 2.0 * s }
+}
+
+// Half the length of this cross product is the sine of the angle
+// for unit vectors. Subtract before multiplying to retain small
+// differences near both zero and pi.
+priv fn twice_normal(a: V, b: V) -> V {
+    cross(sub(a, b), add(a, b))
+}
+
+priv fn point_angle(p: V, q: V) -> f64 {
+    let n = twice_normal(p, q)
+    let d = dot(p, q)
+    if d.abs() <= 1e-15 { d = precise_dot(p, q) }
+    std.f64.atan2(0.5 * dot(n, n).sqrt(), d)
+}
+
+// A sign filter does not give the magnitude needed here. Both
+// arguments carry the same factor of twice the length of a cross b.
+priv fn interior_angle(a: V, b: V, x: V, length: f64, normal: V) -> f64 {
+    let height = 2.0 * determinant(a, b, x).abs()
+    let t = twice_normal(x, normal)
+    let tangent = length * 0.5 * dot(t, t).sqrt()
+    std.f64.atan2(height, tangent)
+}
+
+// Only the nearer foot on the great circle can improve on the
+// endpoints. Test its position before measuring its distance.
+priv fn near_arcs(points: Geometry, arcs: Shape, radians: f64, mut stats: JoinStats) -> bool {
+    for i in 0..arcs.ends.len() {
+        let a = arcs.geometry.vertices[i].p
+        let b = arcs.geometry.vertices[arcs.ends[i]].p
+        let n = twice_normal(a, b)
+        let length = dot(n, n).sqrt()
+        if length == 0.0 { continue }
+        let normal = scale(n, 1.0 / length)
+        for v in points.vertices {
+            stats.vertex_arcs += 1
+            let x = v.p
+            if side(normal, a, x) <= 0.0 || side(normal, x, b) <= 0.0 { continue }
+            stats.interior_angles += 1
+            if interior_angle(a, b, x, length, normal) <= radians { return true }
+        }
+    }
+    false
+}
+
+// For disjoint minor arcs a closest pair includes an endpoint of
+// at least one arc. Visit each vertex pair once, then test the
+// interior of each arc against the vertices of the other geometry.
+priv fn near_disjoint(a: Shape, b: Shape, radians: f64, mut stats: JoinStats) -> bool {
+    for u in a.geometry.vertices {
+        for v in b.geometry.vertices {
+            stats.vertex_pairs += 1
+            if point_angle(u.p, v.p) <= radians { return true }
+        }
+    }
+    // The open complement of each vertex cap is now convex. Each
+    // vertex of A is therefore too far from all of B. In turn, each
+    // point of B is too far from all vertices of A, hence all of A.
+    if radians >= PI * 0.5 { return false }
+    near_arcs(a.geometry, b, radians, mut stats) || near_arcs(b.geometry, a, radians, mut stats)
+}

@@ -7,6 +7,7 @@ priv struct Plan {
     pairs: bool
     return_driver: bool
     limit: u64
+    distance: Threshold
 }
 
 priv struct Side {
@@ -33,12 +34,17 @@ priv fn join_side(inv: Inventory, maps: [std.ReadMap], n: std.json.DocNode)
     Side { rows: move rows, text: .None }
 }
 
-priv fn plan_join(n: std.json.DocNode) -> Plan fails { Rejection } {
+priv fn plan_join(n: std.json.DocNode, model: Option<DistanceModel>) -> Plan fails { Rejection } {
     unique_keys(n)?
     let .Some(relation) = n.get("relation") else { fail reject("relation") }
-    if relation.as_str() != .Some("intersects") { fail reject("relation") }
     let self_join = n.get("right") is .None
     let fields: u64 = if self_join { 2 } else { 3 }
+    let distance: Threshold = std.Default.default()
+    if relation.as_str() == .Some("within") {
+        let .Some(d) = n.get("distance") else { fail reject("distance") }
+        distance = threshold(d, model)?
+        fields += 1
+    } else if relation.as_str() != .Some("intersects") { fail reject("relation") }
     let drive_right = false
     if n.get("drive") is .Some(side) {
         if side.as_str() == .Some("right") { drive_right = true }
@@ -60,7 +66,7 @@ priv fn plan_join(n: std.json.DocNode) -> Plan fails { Rejection } {
         fields += 1
     }
     if n.len() != fields { fail reject("join_member") }
-    Plan { self_join, drive_right, pairs, return_driver: drive_right == return_right, limit }
+    Plan { self_join, drive_right, pairs, return_driver: drive_right == return_right, limit, distance }
 }
 
 priv struct JoinSegment {
@@ -97,7 +103,15 @@ priv struct JoinStats {
     box_rejects: u64
     comparisons: u64
     edge_pairs: u64
+    vertex_pairs: u64
+    vertex_arcs: u64
+    interior_angles: u64
     matches: u64
+    left_ns: u64
+    right_ns: u64
+    ranges_ns: u64
+    intersection_ns: u64
+    distance_ns: u64
     ns: u64
 }
 
@@ -169,19 +183,27 @@ priv fn decode_shape(mut s: Shape, seg: Segment, row: u64) fails { Rejection } {
     prepare(mut s)
 }
 
-priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape) -> bool {
+priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape, distance: Threshold) -> bool {
     let delta = sub(a.geometry.vertices[0].p, b.geometry.vertices[0].p)
-    let bound = a.extent + b.extent + PAD
-    if dot(delta, delta) > bound * bound {
+    let bound = a.extent + b.extent + distance.chord + PAD
+    if bound < 2.0 && dot(delta, delta) > bound * bound {
         stats.cap_rejects += 1
         return false
     }
-    if a.axis == b.axis && disjoint(a.bounds, b.bounds) {
+    if distance.radians == 0.0 && a.axis == b.axis && disjoint(a.bounds, b.bounds) {
         stats.box_rejects += 1
         return false
     }
     stats.comparisons += 1
-    intersects(a, b, mut stats.edge_pairs)
+    if distance.radians == PI { return true }
+    let start = std.perf.now_ns()
+    let hit = intersects(a, b, mut stats.edge_pairs)
+    let end = std.perf.now_ns()
+    stats.intersection_ns += end - start
+    if hit || distance.radians == 0.0 { return hit }
+    let near = near_disjoint(a, b, distance.radians, mut stats)
+    stats.distance_ns += std.perf.now_ns() - end
+    near
 }
 
 // Direct mapping keeps the cache local to a request. Oversized
@@ -247,13 +269,14 @@ priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment,
 }
 
 priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSegment,
-    a: Shape, at: u64, row: u64) -> bool fails { Rejection } {
+    a: Shape, at: u64, row: u64, distance: Threshold) -> bool fails { Rejection } {
     let ordinal = word(part.seg.ordinals, row * 8)
     if ordinal == 0 { fail reject("ordinal") }
     let index = probe_index(part, at)
     let pos = index % cache.boxes.len()
     let saved = cache.boxes[pos]
-    if saved.ordinal == ordinal && a.axis == saved.axis && disjoint(a.bounds, saved.bounds) {
+    if distance.radians == 0.0 && saved.ordinal == ordinal && a.axis == saved.axis &&
+        disjoint(a.bounds, saved.bounds) {
         stats.bounds_hits += 1
         return false
     }
@@ -261,7 +284,7 @@ priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSeg
     cache.boxes[pos] = SavedBox {
         ordinal, axis: cache.shapes[slot].axis, bounds: cache.shapes[slot].bounds
     }
-    compare_shapes(mut stats, a, cache.shapes[slot])
+    compare_shapes(mut stats, a, cache.shapes[slot], distance)
 }
 
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
@@ -270,11 +293,14 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
         if parts[j].probe_count == 0 { continue }
         if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
         let cap = Probe {
-            center: a.geometry.vertices[0].p, chord: a.extent, postings: parts[j].postings.view_of()
+            center: a.geometry.vertices[0].p, chord: (a.extent + plan.distance.chord).min(2.0),
+            postings: parts[j].postings.view_of()
         }
         let cells = if parts[j].sparse.len() != 0 { parts[j].sparse.view_of() }
             else { parts[j].seg.cells }
+        let start = std.perf.now_ns()
         cell_ranges(CellIndex { cells, scheme: ANCHOR }, cap, mut ranges)?
+        result.stats.ranges_ns += std.perf.now_ns() - start
         result.stats.ranges += ranges.spans.len()
         result.stats.pruned_postings += ranges.pruned
         // Anchor postings occur once per row and the ranges are disjoint.
@@ -301,7 +327,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                     mark(mut result.seen[j], row)?
                     result.stats.distinct_probes += 1
                 }
-                if compare_probe(mut cache, mut result.stats, parts[j], a, at, row)? {
+                if compare_probe(mut cache, mut result.stats, parts[j], a, at, row, plan.distance)? {
                     record_hit(mut result, plan, driver, probe)?
                     if !plan.pairs && !plan.self_join && plan.return_driver { return }
                 }
@@ -421,19 +447,23 @@ priv fn eligible_postings(seg: Segment, probes: Bits, count: u64, mut sparse: st
 
 priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode)
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
-    let plan = plan_join(request)?
+    let plan = plan_join(request, inv.distance)?
     let .Some(lhs) = request.get("left") else { fail reject("left") }
     let started = std.perf.now_ns()
     // A partner is not a condition on this side. Resolve both sides
     // in request order before choosing the driving direction.
     let l = join_side(inv, maps, lhs)?
+    let selected_left = std.perf.now_ns()
     let r = Side { rows: [], text: .None }
     if request.get("right") is .Some(rhs) { r = join_side(inv, maps, rhs)? }
+    let selected_right = std.perf.now_ns()
     let parts: Vec<JoinSegment> = []
     let result = JoinResult {
         stats: std.Default.default(), total: 0, best: std.BinaryHeap.new(), rows: [], seen: [],
         left_text: move l.text, right_text: move r.text
     }
+    result.stats.left_ns = selected_left - started
+    if !plan.self_join { result.stats.right_ns = selected_right - selected_left }
     for i in 0..inv.entries.len() {
         let seg = member(maps, i)?
         if seg.scheme != ANCHOR || seg.cells.len / 12 != seg.rows { fail reject("join_postings") }
