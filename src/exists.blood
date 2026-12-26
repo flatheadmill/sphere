@@ -167,6 +167,9 @@ priv fn scope_rows(seg: Segment, mask: [u8], plan: Scope, mut stats: ScopeStats)
         return move found
     }
 
+    for interval in plan.ranges {
+        if std.bytes.cmp(interval.start, interval.end) != .Less { return move found }
+    }
     let lists: Vec<[u8]> = []
     for key in plan.exact {
         let list = find_term(group.terms, key)?
@@ -177,12 +180,21 @@ priv fn scope_rows(seg: Segment, mask: [u8], plan: Scope, mut stats: ScopeStats)
     }
     let selected = bits(0)
     for interval in plan.ranges {
-        let rows = bits(0)
+        let (first, end) = interval_span(group.terms, interval)?
+        if first == end { return move found }
+        // One value already has its observations in order.
+        if first + 1 == end {
+            let list = interval_list(group.terms, interval, first)?
+            lists.push(list)
+            stats.lists += 1
+            stats.entries += list.len / 4
+            continue
+        }
+        let rows = bits(group.count)
         let work: RangeStats = std.Default.default()
-        scan_interval(group.terms, group.count, "", interval, mut rows, mut work)?
+        scan_interval(group.terms, "", interval, first, end, mut rows, mut work)?
         stats.lists += work.values
         stats.entries += work.postings
-        if rows.size == 0 { return move found }
         if selected.size == 0 { selected = move rows }
         else { intersect_rows(mut selected, rows) }
     }
@@ -216,6 +228,7 @@ priv fn scope_rows(seg: Segment, mask: [u8], plan: Scope, mut stats: ScopeStats)
             let other = std.bytes.load_u32_le(lists[k], at * 4).to_u64()
             if other >= group.count { fail reject("term_row") }
             if other != obs { break false }
+            positions[k] = at + 1
         } else { true }
         if hit { project(mut found, mut cursor, group, mask, obs, mut stats)? }
     }

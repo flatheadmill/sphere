@@ -121,31 +121,33 @@ priv fn numeric_key(key: [u8]) -> bool {
     (key[5] == 0 && last == 255) || (key[5] == 2 && last == 0)
 }
 
+priv fn interval_span(terms: Table, plan: Interval) -> (u64, u64) fails { Rejection } {
+    if std.bytes.cmp(plan.start, plan.end) != .Less { return (0, 0) }
+    (lower_term(terms, plan.start)?, lower_term(terms, plan.end)?)
+}
+
+priv fn interval_list(terms: Table, plan: Interval, i: u64) -> [u8] from { terms }
+    fails { Rejection } {
+    let data = item(terms, i)?
+    let key = term_key(data)?
+    if !numeric_key(key) || !in_range(plan, key) { fail reject("numeric_key") }
+    data[8 + key.len..data.len]
+}
+
 // Each list represents one value. Form the union before intersecting
 // with any other condition, even another condition on this same path.
-priv fn scan_interval(terms: Table, count: u64, mask: [u8], plan: Interval,
+priv fn scan_interval(terms: Table, mask: [u8], plan: Interval, first: u64, end: u64,
     mut rows: Bits, mut stats: RangeStats) fails { Rejection } {
-    if std.bytes.cmp(plan.start, plan.end) == .Less {
-        let first = lower_term(terms, plan.start)?
-        let end = lower_term(terms, plan.end)?
-        if first < end && rows.size == 0 { rows = bits(count) }
-        for i in first..end {
-            let data = item(terms, i)?
-            let key = term_key(data)?
-            if !numeric_key(key) || !in_range(plan, key) {
-                fail reject("numeric_key")
-            }
-            stats.values += 1
-            let at = 8 + key.len
-            while at < data.len {
-                let row = std.bytes.load_u32_le(data, at).to_u64()
-                if row >= count { fail reject("posting_row") }
-                stats.postings += 1
-                if !masked(mask, row) && !has(rows, row) {
-                    mark(mut rows, row)?
-                    stats.live_rows += 1
-                }
-                at += 4
+    for i in first..end {
+        let list = interval_list(terms, plan, i)?
+        stats.values += 1
+        for j in 0..(list.len / 4) {
+            let row = std.bytes.load_u32_le(list, j * 4).to_u64()
+            if row >= rows.size { fail reject("posting_row") }
+            stats.postings += 1
+            if !masked(mask, row) && !has(rows, row) {
+                mark(mut rows, row)?
+                stats.live_rows += 1
             }
         }
     }
@@ -155,7 +157,8 @@ priv fn range_rows(seg: Segment, mask: [u8], plan: Interval, mut stats: RangeSta
     -> Bits fails { Rejection } {
     let started = std.perf.now_ns()
     let rows = bits(seg.rows)
-    scan_interval(seg.terms, seg.rows, mask, plan, mut rows, mut stats)?
+    let (first, end) = interval_span(seg.terms, plan)?
+    scan_interval(seg.terms, mask, plan, first, end, mut rows, mut stats)?
     stats.ns += std.perf.now_ns() - started
     move rows
 }
