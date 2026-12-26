@@ -104,7 +104,9 @@ priv struct JoinStats {
     comparisons: u64
     edge_pairs: u64
     vertex_pairs: u64
+    point_angles: u64
     vertex_arcs: u64
+    wedge_tests: u64
     interior_angles: u64
     matches: u64
     left_ns: u64
@@ -184,25 +186,29 @@ priv fn decode_shape(mut s: Shape, seg: Segment, row: u64) fails { Rejection } {
 }
 
 priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape, distance: Threshold) -> bool {
-    let delta = sub(a.geometry.vertices[0].p, b.geometry.vertices[0].p)
-    let bound = a.extent + b.extent + distance.chord + PAD
-    if bound < 2.0 && dot(delta, delta) > bound * bound {
+    let bound = a.extent + b.extent + distance.chord
+    if beyond(a.geometry.vertices[0].p, b.geometry.vertices[0].p, bound) {
         stats.cap_rejects += 1
         return false
     }
-    if distance.radians == 0.0 && a.axis == b.axis && disjoint(a.bounds, b.bounds) {
+    let apart = a.axis == b.axis && disjoint(a.bounds, b.bounds)
+    if apart && distance.radians == 0.0 {
         stats.box_rejects += 1
         return false
     }
     stats.comparisons += 1
     if distance.radians == PI { return true }
     let start = std.perf.now_ns()
-    let hit = intersects(a, b, mut stats.edge_pairs)
-    let end = std.perf.now_ns()
-    stats.intersection_ns += end - start
-    if hit || distance.radians == 0.0 { return hit }
-    let near = near_disjoint(a, b, distance.radians, mut stats)
-    stats.distance_ns += std.perf.now_ns() - end
+    // Disjoint boxes rule out intersection, not proximity.
+    if !apart {
+        let hit = intersects(a, b, mut stats.edge_pairs)
+        let end = std.perf.now_ns()
+        stats.intersection_ns += end - start
+        if hit || distance.radians == 0.0 { return hit }
+        start = end
+    }
+    let near = near_disjoint(a, b, distance, mut stats)
+    stats.distance_ns += std.perf.now_ns() - start
     near
 }
 
