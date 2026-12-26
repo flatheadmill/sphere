@@ -179,4 +179,15 @@ with tempfile.TemporaryDirectory() as work:
     assert b'unicode18-v1' in data
     path.write_bytes(data.replace(b'unicode18-v1', b'unicode18-v2'))
     db("inspect", error="segment_config")
+
+    # In the split layout the second row exceeds the candidate limit
+    # before the second distinct expansion turns up in the last segment.
+    assert load("precedence", [record(s) for s in ("park", "park", "parks")], 1) == 0
+    for step in ("split", "merged"):
+        if step == "merged":
+            db("merge")
+        db("query", request=text("park", max_expansions=1, max_candidates=1),
+           error="text_expansions")
+        db("query", request=text("park", max_expansions=2, max_candidates=1),
+           error="text_candidates")
     print("lexical membership, bounds, joins and native rebuild checks passed")
