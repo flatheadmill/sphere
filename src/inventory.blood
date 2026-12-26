@@ -1,0 +1,290 @@
+namespace sphere
+
+// Publication tests provide a layer that can stop at a named boundary.
+priv service Events {
+    fn phase(name: str) fails { Rejection }
+}
+
+priv layer Quiet: Events {
+    fn phase(_name: str) {}
+}
+
+@derive(std.Json, Copy)
+priv struct Artifact {
+    key: u64
+    bytes: u64
+    stamp: u64
+}
+
+priv fn absent() -> Artifact {
+    Artifact { key: 0, bytes: 0, stamp: 0 }
+}
+
+@derive(std.Json)
+priv struct Entry {
+    file: Artifact
+    mask: Artifact
+    base: u64
+    end: u64
+    rows: u64
+    deleted: u64
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    token: str
+    bytes: u64
+    digest: u64
+    batch: u64
+    budget: u64
+    base: u64
+    records: u64
+    points: u64
+    lines: u64
+    areas: u64
+    rejected: u64
+    log: Artifact
+}
+
+@derive(std.Json)
+priv struct Inventory {
+    directory: u64
+    generation: u64
+    serial: u64
+    records: u64
+    live: u64
+    entries: Vec<Entry>
+    receipts: Vec<Receipt>
+}
+
+priv fn filename(dir: str, db: u64, key: u64) -> str {
+    "$dir/sphere.$db.$key"
+}
+
+priv fn settle(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+// Failed attempts can leave files beyond the last committed serial.
+// No other writer can allocate a name while we hold the writer lock.
+priv fn reserve_name(dir: str, mut inv: Inventory) -> u64
+    needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
+    while inv.serial < std.u64.MAX {
+        inv.serial += 1
+        if !std.sys.Fs.exists(filename(dir, inv.directory, inv.serial))? { return inv.serial }
+    }
+    fail reject("serial_exhausted")
+}
+
+priv fn write_new(path: str, data: [u8]) needs { std.sys.Fs, Events }
+    fails { std.sys.IoError, Rejection } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    Events.phase("created")?
+    std.sys.Fs.write_all(fd, data)?
+    Events.phase("written")?
+    std.sys.Fs.sync(fd, .Stable)?
+    Events.phase("synced")?
+}
+
+priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
+    fails { Rejection, std.sys.IoError } {
+    if inv.generation == std.u64.MAX { fail reject("generation_exhausted") }
+    inv.generation += 1
+    let key = reserve_name(dir, mut inv)?
+    let stage = filename(dir, inv.directory, key)
+    let body = std.json.encode(inv)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("SPHINV01")
+    buf.push_u64_le(std.hash.xxh64(body, 0))
+    buf.push_str(body)
+    // Settle all referenced names before replacing the only root.
+    settle(dir)?
+    write_new(stage, buf)?
+    Events.phase("before_rename")?
+    std.sys.Fs.rename(stage, "$dir/CURRENT")?
+    Events.phase("after_rename")?
+    settle(dir) catch { std.sys.IoError { .. } => fail reject("publication_uncertain") }
+    Events.phase("published")?
+}
+
+priv fn initialize(dir: str) needs { std.sys.Fs, Events, std.sys.Stdio }
+    fails { Rejection, std.sys.IoError } {
+    std.sys.Fs.create_dir(dir)?
+    settle("$dir/..")?
+    let (_, nonce) = std.sys.Fs.temp_seed(dir)
+    let inv = Inventory {
+        directory: nonce, generation: 0, serial: 0, records: 0,
+        live: 0, entries: [], receipts: []
+    }
+    publish(dir, mut inv)?
+    describe(inv)?
+}
+
+priv fn describe(inv: Inventory) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.json.encode(inv))?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn register(mut seen: Map<u64, bool>, key: u64, serial: u64) fails { Rejection } {
+    if key == 0 || key >= serial || seen.contains(key) { fail reject("artifact_key") }
+    seen.insert(key, true)
+}
+
+priv fn validate(inv: Inventory) fails { Rejection } {
+    if inv.generation == 0 || inv.serial == 0 { fail reject("inventory_generation") }
+    let seen: Map<u64, bool> = Map.new()
+    let tokens: Map<str, bool> = Map.new()
+    let high: u64 = 0
+    for r in inv.receipts {
+        if r.base != high || r.records > inv.records - high ||
+            r.rejected > r.records || r.points > r.records - r.rejected ||
+            r.lines > r.records - r.rejected - r.points ||
+            r.areas != r.records - r.rejected - r.points - r.lines ||
+            r.token.is_empty() || tokens.contains(r.token) {
+            fail reject("inventory_receipt")
+        }
+        tokens.insert(r.token.clone(), true)
+        register(mut seen, r.log.key, inv.serial)?
+        high += r.records
+    }
+    if high != inv.records { fail reject("inventory_records") }
+    let last: u64 = 0
+    let live: u64 = 0
+    for e in inv.entries {
+        register(mut seen, e.file.key, inv.serial)?
+        if e.base < last || e.end <= e.base || e.end > high || e.rows == 0 ||
+            e.rows > e.end - e.base || e.rows > 0xffffffff || e.deleted > e.rows {
+            fail reject("inventory_span")
+        }
+        if e.deleted > 0 { register(mut seen, e.mask.key, inv.serial)? }
+        else if e.mask.key != 0 || e.mask.bytes != 0 || e.mask.stamp != 0 {
+            fail reject("inventory_mask")
+        }
+        last = e.end
+        live += e.rows - e.deleted
+    }
+    if inv.live != live { fail reject("inventory_live") }
+}
+
+priv fn current(dir: str) -> Inventory needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
+    let raw = std.sys.Fs.read("$dir/CURRENT")?
+    let bytes = raw.view_of()
+    if bytes.len < 16 || std.bytes.cmp(bytes[0..8], "SPHINV01") != .Equal ||
+        word(bytes, 8) != std.hash.xxh64(bytes[16..bytes.len], 0) {
+        fail reject("inventory_checksum")
+    }
+    let inv: Inventory = std.json.decode_bytes(bytes[16..bytes.len]) catch {
+        std.json.Bad { .. } => fail reject("inventory_json")
+    }
+    validate(inv)?
+    inv
+}
+
+priv fn close_maps(move maps: Vec<std.ReadMap>) {
+    maps.drain_with { move m => std.ReadMap.close(move m) ?? () }
+}
+
+priv fn map_file(path: str, bytes: u64) -> std.ReadMap from {}
+    needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.len != bytes { fail reject("artifact_size") }
+    std.sys.Fs.mmap_ro_fd(fd)?
+}
+
+priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, audit: bool)
+    needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    Events.phase("opening")?
+    for r in inv.receipts {
+        let log = map_file(filename(dir, inv.directory, r.log.key), r.log.bytes)?
+        defer std.ReadMap.close(move log)?
+        if std.hash.xxh64(log.view_of(), 0) != r.log.stamp { fail reject("receipt_checksum") }
+    }
+    for e in inv.entries {
+        maps.push(map_file(filename(dir, inv.directory, e.file.key), e.file.bytes)?)
+        let bytes = maps.view_of()[maps.len() - 1].view_of()
+        let seg = open_segment(bytes, audit)?
+        if word(bytes, 192) != e.file.stamp || seg.scheme != ANCHOR || seg.rows != e.rows ||
+            seg.records != e.end || word(seg.ordinals, 0) <= e.base ||
+            word(seg.ordinals, 8 * (seg.rows - 1)) > e.end {
+            fail reject("wrong_segment")
+        }
+        if e.deleted != 0 { fail reject("unsupported_mask") }
+        maps.push(std.ReadMap.empty())
+    }
+}
+
+// No path in the inventory is opened again once the pin is released.
+// On local POSIX filesystems an unlinked file survives in its mappings.
+priv fn snapshot(dir: str, mut maps: Vec<std.ReadMap>, audit: bool) -> Inventory
+    needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let pin = std.sys.Fs.lock_path("$dir/readers", .Shared)?
+    defer std.sys.Fs.Lock.release(move pin)
+    let inv = current(dir)?
+    inventory_maps(dir, inv, mut maps, audit)?
+    inv
+}
+
+priv fn collect_files(dir: str, inv: Inventory, apply: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let keep: Map<u64, bool> = Map.new()
+    for r in inv.receipts { keep.insert(r.log.key, true) }
+    for e in inv.entries {
+        keep.insert(e.file.key, true)
+        if e.deleted > 0 { keep.insert(e.mask.key, true) }
+    }
+    let pin = std.sys.Fs.lock_path("$dir/readers", .Exclusive)?
+    defer std.sys.Fs.Lock.release(move pin)
+    let db = inv.directory
+    let prefix = "sphere.$db."
+    let keys: Vec<u64> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.kind != .File || !e.name.starts_with(prefix) { continue }
+        let key = std.text.parse_u64(e.name[prefix.len()..e.name.len()]) ?? 0
+        if key > 0 && e.name == "sphere.$db.$key" && !keep.contains(key) {
+            keys.push(key)
+        }
+    }
+    keys.sort_u64()
+    if apply {
+        for key in keys { std.sys.Fs.remove(filename(dir, db, key))? }
+        settle(dir)?
+    }
+    let list = std.json.encode(keys)
+    std.sys.Stdio.write_out("{\"unreferenced\":$list,\"applied\":$apply}\n")?
+}
+
+priv fn mutate(dir: str, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let writer = std.sys.Fs.lock_path("$dir/writer")?
+    defer std.sys.Fs.Lock.release(move writer)
+    // A previous writer may have stopped just after rename.
+    settle(dir)?
+    let inv = current(dir)?
+    let maps: Vec<std.ReadMap> = Vec.new()
+    defer close_maps(move maps)
+    inventory_maps(dir, inv, mut maps, false)?
+    if args[2] == "gc" && (args.len() == 3 || (args.len() == 4 && args[3] == "apply")) {
+        collect_files(dir, inv, args.len() == 4)?
+    } else {
+        fail reject("usage")
+    }
+}
+
+priv fn database(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
+    fails { Rejection, std.sys.IoError, std.os.Errno } {
+    if args.len() < 3 { fail reject("usage") }
+    let dir = args[1].clone()
+    if args[2] == "gc" {
+        mutate(dir, args)?
+        return
+    }
+    let maps: Vec<std.ReadMap> = Vec.new()
+    defer close_maps(move maps)
+    let inv = snapshot(dir, mut maps, args[2] == "audit")?
+    Events.phase("mapped")?
+    if args[2] != "inspect" { fail reject("usage") }
+    describe(inv)?
+}

@@ -74,9 +74,17 @@ priv fn scan(data: [u8], output: str, mode: u8, scheme: u64) needs { std.sys.Fs,
     std.sys.Stdio.write_out("{\"records\":$row,\"rejected\":$errors,\"points\":$p,\"lines\":$l,\"areas\":$a}\n")?
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
     fails { std.sys.IoError, std.os.Errno, Rejection } {
     if args.len() < 2 { fail reject("usage") }
+    if args[0] == "init" && args.len() == 2 {
+        initialize(args[1])?
+        return
+    }
+    if args[0] == "db" {
+        database(args)?
+        return
+    }
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
     defer std.ReadMap.close(move map)?
     if args[0] == "ingest" && args.len() >= 3 && args.len() <= 5 {
@@ -118,7 +126,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Quiet } {
         run(std.os.args()) catch {
             Rejection { reason } => {
                 std.sys.Stdio.eprintln("{\"error\":\"$reason\"}")
