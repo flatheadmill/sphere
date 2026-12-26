@@ -113,17 +113,6 @@ priv struct JoinResult {
     right_range: Option<RangeStats>
 }
 
-priv fn apply_mask(mut set_bits: Bits, mask: [u8]) -> u64 {
-    let count: u64 = 0
-    for i in 0..set_bits.words.len() {
-        if mask.len != 0 {
-            set_bits.words[i] = set_bits.words[i] & (word(mask, i * 8) ^ std.u64.MAX)
-        }
-        count += set_bits.words[i].popcount()
-    }
-    count
-}
-
 priv fn remember(mut result: JoinResult, a: Address) fails { Rejection } {
     if !has(result.rows[a.index], a.row) {
         mark(mut result.rows[a.index], a.row)?
@@ -483,8 +472,8 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
         let right = if plan.self_join { Bits { words: left.words.clone(), size: left.size } }
             else { std.mem.replace(mut r.rows[i], bits(0)) }
         if plan.drive_right { std.mem.swap(mut left, mut right) }
-        result.stats.driver_rows += apply_mask(mut left, mask)
-        let probe_count = apply_mask(mut right, mask)
+        result.stats.driver_rows += count_rows(left)
+        let probe_count = count_rows(right)
         result.stats.probe_rows += probe_count
         if !plan.pairs { result.rows.push(bits(seg.rows)) }
         result.seen.push(bits(seg.rows))

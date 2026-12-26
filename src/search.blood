@@ -19,6 +19,12 @@ priv fn has(set_bits: Bits, row: u64) -> bool {
     (set_bits.words[row / 64] & (1u64 << (row % 64))) != 0
 }
 
+priv fn count_rows(rows: Bits) -> u64 {
+    let count: u64 = 0
+    for w in rows.words { count += w.popcount() }
+    count
+}
+
 priv fn lower(data: [u8], start: u64, end: u64, cell: u64) -> u64 {
     let lo = start
     let hi = end

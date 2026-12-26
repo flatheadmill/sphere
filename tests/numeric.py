@@ -186,10 +186,17 @@ with tempfile.TemporaryDirectory() as tmp:
     words = dict(path=["label"], analyzer="unicode18-v1", query="park", edits="osa-v1",
                  max_candidates=1, max_expansions=2)
     rows = [dict(a=v, label=label) for v, label in [(0, "park"), (1, "park"), (2, "parks")]]
+    rows.append(dict(a=-1, label="stone"))
     assert load("compose", rows, batch=1) == 0
-    for step in ["split", "merged"]:
-        if step == "merged":
+    for step in ["split", "merged", "masked", "compacted"]:
+        if step == "masked":
+            db("delete", req=[4])
+        if step in ["merged", "compacted"]:
             db("merge")
+        stone = dict(center=[3, 0], radians=0.001, path=["a"], eq=-1)
+        a, b = db("verify", req=[stone, dict(stone, **interval(gte=-1))])
+        expected = [4] if step in ["split", "merged"] else []
+        assert ordinals(a) == ordinals(b) == expected
         q = dict(interval(gte=1, lte=1), text=words)
         r, = db("verify", req=q)
         assert ordinals(r) == [2]
@@ -203,14 +210,19 @@ with tempfile.TemporaryDirectory() as tmp:
         r, = db("verify", req=dict(q, text=words))
         assert ordinals(r) == [2] and r["text"]["candidates"] == 1
         for drive in ["left", "right"]:
-            join = dict(left=interval(lte=1), right=interval(gte=1), drive=drive,
-                        relation="within", distance=dict(unit="deg", value=1.5))
-            got, = db("join", req=join)
-            assert [(x["left"]["ordinal"], x["right"]["ordinal"])
-                    for x in got["matches"]] == [(1, 2), (2, 3)]
+            near = dict(drive=drive, relation="within", distance=dict(unit="deg", value=1.5))
+            join = dict(near, left=interval(gte=0, lte=1), right=interval(gte=1))
+            got, same, exact = db("join", req=[join, dict(near, left=interval(gte=0)),
+                                              dict(near, left=dict(path=["a"], eq=-1),
+                                                   right=interval(gte=0))])
+            assert exact["total"] == len(expected)
+            for result in [got, same]:
+                assert [(x["left"]["ordinal"], x["right"]["ordinal"])
+                        for x in result["matches"]] == [(1, 2), (2, 3)]
             assert got["left_range"]["live_rows"] == got["right_range"]["live_rows"] == 2
             join["left"]["text"] = words
             db("join", req=join, error="text_candidates")
+            db("join", req=dict(join, right=interval(gt=100)), error="text_candidates")
             db("join", req=dict(join, right=interval(gt=2, lt=1)), error="range_inverted")
     # Reordering declared paths must not change the meaning of a stored field number.
     first = dict(numeric=dict(paths=[["a"], ["b"]]))

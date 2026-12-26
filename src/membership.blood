@@ -307,6 +307,14 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits)
     }
 }
 
+priv fn apply_mask(mut rows: Bits, mask: [u8]) {
+    if mask.len == 0 { return }
+    for i in 0..rows.words.len() {
+        rows.words[i] = rows.words[i] & (word(mask, i * 8) ^ std.u64.MAX)
+    }
+}
+
+// Return only live rows, whether the caller is a query or a join.
 priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare: bool)
     -> Selection fails { Rejection } {
     let started = std.perf.now_ns()
@@ -320,8 +328,10 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         if plan.range is .Some(r) { keep = range_rows(seg, mask, r, mut numeric)? }
         if plan.key.len() > 0 {
             let exact = filter_rows(seg, plan.key)?
-            if keep.size == 0 { keep = move exact }
-            else {
+            if plan.range is .None {
+                keep = move exact
+                apply_mask(mut keep, mask)
+            } else {
                 for j in 0..keep.words.len() { keep.words[j] = keep.words[j] & exact.words[j] }
             }
         }
@@ -361,9 +371,7 @@ priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection
     let doc = std.json.Doc.new()
     let generation = inv.generation
     let total: u64 = 0
-    for rows in selected.rows {
-        for w in rows.words { total += w.popcount() }
-    }
+    for rows in selected.rows { total += count_rows(rows) }
     out.push_str("{\"generation\":$generation,\"total\":$total")
     if selected.text is .Some(t) {
         out.push_str(",\"text\":")
