@@ -38,7 +38,7 @@ def load(name, geometries, config=None, batch=5):
             f = dict(type="Feature", geometry=g, properties=dict(i=i, label="all"))
             stream.write(b"\x1e" + json.dumps(f).encode() + b"\n")
     receipt, = db("add", root / "data", "one", batch)
-    assert not receipt["rejected"], receipt
+    assert receipt["rejected"] == geometries.count(None), receipt
     db("audit")
 
 
@@ -125,6 +125,12 @@ def geometry_checks():
                 expected.append(int(not d))
             if d == 0:
                 tests = [(1e-30, 1)]
+            elif cases[i][:2] == (point(0, 1), equator):
+                # Pin the computed angle at this interior foot. It is
+                # one step above the conversion of one degree.
+                foot = float.fromhex("0x1.1df46a2529d3ap-6")
+                assert math.nextafter(foot, 0) == d
+                tests = [(d, 0), (foot, 1), (math.nextafter(foot, math.inf), 1)]
             elif degrees in (90, 180):
                 requests.append(within(degrees, "deg", **sides))
                 expected.append(1)
@@ -225,6 +231,33 @@ with tempfile.TemporaryDirectory() as tmp:
     assert response["stats"]["bounds_hits"] > 0
     assert [(m["left"]["ordinal"], m["right"]["ordinal"])
             for m in response["matches"]] == [(1, 2), (1, 4), (2, 4), (3, 5)]
+
+    load("lines", [point(0, 0), point(0, 0), line([15, 0], [1, 0]), point(30, 0)])
+    response, = db("join", request=q)
+    assert response["stats"]["bounds_hits"] > 0
+    assert [(m["left"]["ordinal"], m["right"]["ordinal"])
+            for m in response["matches"]] == [(1, 2), (1, 3), (2, 3)]
+
+    for name, config in [("radius", earth), ("combined", dict(earth, text=text))]:
+        load(name, points, config, 2)
+        db("merge")
+        full = segment().read_bytes()
+        db("delete", request=[3])
+        db("merge")
+        compact = segment().read_bytes()
+        load(name + "Full", points, config)
+        assert full == segment().read_bytes()
+        load(name + "Compact", points[:2] + [None] + points[3:], config)
+        assert compact == segment().read_bytes()
+
+    # Distance and the other side cannot reduce a text candidate count.
+    words = dict(path=["label"], query="all", analyzer="unicode18-v1", edits="exact",
+                 max_expansions=5, max_candidates=4)
+    for drive in ("left", "right"):
+        q = within(2, "deg", left=selector(0), right=dict(text=words), drive=drive)
+        counts([q], [1])
+        low = dict(q, right=dict(text=dict(words, max_candidates=3)))
+        db("join", request=low, error="text_candidates")
 
     # Substitute a well formed segment with the same rows and a different radius.
     load("first", points, earth)
