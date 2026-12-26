@@ -1,0 +1,96 @@
+namespace sphere
+
+priv const PI: f64 = 3.141592653589793
+
+@derive(Copy)
+priv struct Cap {
+    center: V
+    radians: f64
+    chord: f64
+    opposite: f64
+    sine: f64
+}
+
+priv fn cap(c: V, radius: f64) -> Cap fails { Rejection } {
+    if !radius.is_finite() || radius <= 0.0 || radius > PI { fail reject("radius") }
+    let (s, t) = std.f64.sin_cos(radius * 0.5)
+    Cap { center: c, radians: radius, chord: 2.0 * s, opposite: 2.0 * t, sine: radius.sin() }
+}
+
+// Use the shorter of the chord to the center and the chord to the
+// antipode. A chord near a diameter loses the last bits of the angle.
+priv fn covers(q: Cap, p: V) -> bool {
+    if q.radians == PI { return true }
+    if q.radians > PI * 0.5 {
+        let d = add(p, q.center)
+        return dot(d, d).sqrt() >= q.opposite
+    }
+    let d = sub(p, q.center)
+    dot(d, d).sqrt() <= q.chord
+}
+
+// The caller already checked both endpoints. A closer point exists
+// only when the perpendicular foot lies on the minor arc.
+priv fn hits_edge(q: Cap, a: V, b: V) -> bool {
+    let n = cross(sub(a, b), add(a, b))
+    let length = dot(n, n).sqrt()
+    if length == 0.0 { return false }
+    let normal = scale(n, 1.0 / length)
+    if side(normal, a, q.center) < 0.0 || side(normal, q.center, b) < 0.0 { return false }
+    let d = side(a, b, q.center).abs()
+    d == 0.0 || 2.0 * d / length <= q.sine
+}
+
+priv fn matches(q: Cap, g: Geometry) -> bool {
+    for v in g.vertices {
+        if covers(q, v.p) { return true }
+    }
+    // Beyond a hemisphere, the open complement is convex. If it
+    // contains every vertex it also contains the admitted geometry.
+    if g.kind == POINT || q.radians >= PI * 0.5 { return false }
+    if g.kind == LINE {
+        for i in 1..g.vertices.len() {
+            if hits_edge(q, g.vertices[i - 1].p, g.vertices[i].p) { return true }
+        }
+        return false
+    }
+    for r in g.rings {
+        for i in r.start..r.end {
+            if hits_edge(q, g.vertices[i].p, g.vertices[following(r, i)].p) { return true }
+        }
+    }
+    let f = face(g.vertices[0].p)
+    let center = chart(f, q.center)
+    if center.z < 0.24 { return false }
+    let points: Vec<V> = Vec.with_capacity(g.vertices.len())
+    for v in g.vertices { points.push(chart(f, v.p)) }
+    let inside = false
+    for r in g.rings {
+        if r.shell && inside { return true }
+        let side_of_ring = locate(points, r, center)
+        if side_of_ring == 0 { return true }
+        if side_of_ring > 0 { inside = r.shell }
+    }
+    inside
+}
+
+test "caps include the boundary but not the missing material in a hole" {
+    let doc = std.json.Doc.parse(r#"{"type":"MultiPolygon","coordinates":[[[[0,0],[8,0],[8,8],[0,8],[0,0]],[[1,1],[1,6],[6,6],[6,1],[1,1]]]]}"#)?
+    let g = empty_geometry()
+    read_geometry(mut g, doc.root())?
+    topology(g)?
+    assert matches(cap(position(7.0, 7.0)?.p, 1e-10)?, g)
+    assert !matches(cap(position(2.0, 2.0)?.p, 1e-10)?, g)
+    assert matches(cap(position(4.0, 0.0)?.p, 1e-24)?, g)
+    assert !matches(cap(position(-176.0, 0.0)?.p, 1e-12)?, g)
+    assert matches(cap(position(-176.0, 0.0)?.p, PI)?, g)
+}
+
+test "closed caps test the interior of a geodesic line" {
+    let q = cap(position(180.0, 0.0)?.p, 1e-24)?
+    assert hits_edge(q, position(179.0, 0.0)?.p, position(-179.0, 0.0)?.p)
+    assert !hits_edge(q, position(1.0, 0.0)?.p, position(2.0, 0.0)?.p)
+    let p = position(0.0, 0.0)?.p
+    assert !covers(cap(q.center, PI - 1e-10)?, p)
+    assert covers(cap(q.center, PI)?, p)
+}

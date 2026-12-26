@@ -129,3 +129,26 @@ test "face axes and Hilbert child orientations are inverse" {
     }
     assert hilbert(0, 536870912, 536870912, 30) == 0x1000000000000001
 }
+
+// Check the premise of the pruning rule, not just posting order. The
+// final count also rules out postings not produced by any geometry.
+priv fn audit_postings(seg: Segment, g: Geometry, row: u64) -> u64 fails { Rejection } {
+    let wanted: Vec<Posting> = []
+    post_geometry(mut wanted, g, row.to_u32(), seg.scheme)
+    for target in wanted {
+        let lo: u64 = 0
+        let hi = seg.cells.len / 12
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let id = word(seg.cells, mid * 12)
+            let r = std.bytes.load_u32_le(seg.cells, mid * 12 + 8)
+            if id < target.cell || (id == target.cell && r < target.row) { lo = mid + 1 }
+            else { hi = mid }
+        }
+        if lo == seg.cells.len / 12 || word(seg.cells, lo * 12) != target.cell ||
+            std.bytes.load_u32_le(seg.cells, lo * 12 + 8) != target.row {
+            fail reject("cell_assignment")
+        }
+    }
+    wanted.len()
+}

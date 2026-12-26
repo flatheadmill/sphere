@@ -1,0 +1,222 @@
+namespace sphere
+
+priv struct Bits {
+    words: Vec<u64>
+    size: u64
+}
+
+priv fn bits(rows: u64) -> Bits {
+    Bits { words: Vec.filled((rows + 63) / 64, 0), size: rows }
+}
+
+priv fn mark(mut set_bits: Bits, row: u64) fails { Rejection } {
+    if row >= set_bits.size { fail reject("posting_row") }
+    let i = row / 64
+    set_bits.words[i] = set_bits.words[i] | (1u64 << (row % 64))
+}
+
+priv fn has(set_bits: Bits, row: u64) -> bool {
+    (set_bits.words[row / 64] & (1u64 << (row % 64))) != 0
+}
+
+priv fn lower(data: [u8], start: u64, end: u64, cell: u64) -> u64 {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if word(data, mid * 12) < cell { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+@derive(Copy)
+priv struct Cell {
+    id: u64
+    axis: u64
+    step: u64
+    s: f64
+    t: f64
+    width: f64
+}
+
+priv fn child(c: Cell, pos: u64) -> Cell {
+    let step = c.step >> 2
+    let ij = ORDER[c.axis][pos]
+    let d = c.width * 0.25
+    let x = if ij < 2 { -d } else { d }
+    let y = if ij % 2 == 0 { -d } else { d }
+    Cell {
+        id: c.id - c.step + (2 * pos + 1) * step
+        axis: c.axis ^ TURN[pos]
+        step
+        s: c.s + x
+        t: c.t + y
+        width: c.width * 0.5
+    }
+}
+
+priv fn rows_in(data: [u8], start: u64, end: u64, mut found: Bits) fails { Rejection } {
+    for i in start..end {
+        mark(mut found, std.bytes.load_u32_le(data, i * 12 + 8).to_u64())?
+    }
+}
+
+priv fn visit(seg: Segment, q: Cap, c: Cell, start: u64, end: u64, mut found: Bits)
+    fails { Rejection } {
+    if start == end { return }
+    // The quadratic face projection has slope at most 8/3. Normalizing
+    // cannot increase distance on a face. Half the diagonal in ST times
+    // that slope is less than twice the width. An anchor can reach a
+    // further two widths. Descendants have no greater allowance.
+    let bound = q.chord + PAD + c.width * (if seg.scheme == ANCHOR { 4.0 } else { 2.0 })
+    if bound < 2.0 {
+        let delta = sub(q.center, direction(c.id >> 61, c.s, c.t))
+        if dot(delta, delta) > bound * bound { return }
+    }
+    if c.step == 1 || end - start <= 4 || q.radians == PI {
+        rows_in(seg.cells, start, end, mut found)?
+        return
+    }
+    // The cell itself falls between the second and third children.
+    let left = lower(seg.cells, start, end, c.id)
+    let right = lower(seg.cells, left, end, c.id + 1)
+    rows_in(seg.cells, left, right, mut found)?
+    let first = lower(seg.cells, start, left, c.id - (c.step >> 1))
+    let last = lower(seg.cells, right, end, c.id + (c.step >> 1))
+    visit(seg, q, child(c, 0), start, first, mut found)?
+    visit(seg, q, child(c, 1), first, left, mut found)?
+    visit(seg, q, child(c, 2), right, last, mut found)?
+    visit(seg, q, child(c, 3), last, end, mut found)?
+}
+
+priv fn candidates(seg: Segment, q: Cap) -> Bits fails { Rejection } {
+    if seg.scheme == 0 { fail reject("no_spatial_index") }
+    let found = bits(seg.rows)
+    let start: u64 = 0
+    for f in 0..6 {
+        let end = lower(seg.cells, start, seg.cells.len / 12, (f + 1) << 61)
+        let root = Cell {
+            id: hilbert(f, 0, 0, 0)
+            axis: f & 1
+            step: 1u64 << 60
+            s: 0.5
+            t: 0.5
+            width: 1.0
+        }
+        visit(seg, q, root, start, end, mut found)?
+        start = end
+    }
+    found
+}
+
+priv fn filter_rows(seg: Segment, key: [u8]) -> Bits fails { Rejection } {
+    let keep = bits(seg.rows)
+    let list = find_term(seg.terms, key)?
+    for i in 0..(list.len / 4) {
+        mark(mut keep, std.bytes.load_u32_le(list, 4 * i).to_u64())?
+    }
+    keep
+}
+
+priv fn verify(seg: Segment, q: Cap, key: [u8], spatial: Bits, keep: Bits, hits: Bits)
+    fails { Rejection } {
+    let doc = std.json.Doc.new()
+    let g = empty_geometry()
+    let keys: Vec<Vec<u8>> = []
+    for row in 0..seg.rows {
+        decode_geometry(mut g, item(seg.geometry, row)?, false)?
+        let direct = matches(q, g)
+        if direct && !has(spatial, row) { fail reject("missing_candidate") }
+        let property = true
+        if key.len != 0 {
+            read_envelope(mut doc, item(seg.envelopes, row)?)?
+            property_keys(mut keys, doc.root())?
+            property = false
+            for k in keys {
+                if std.bytes.cmp(k, key) == .Equal { property = true }
+            }
+            if property != has(keep, row) { fail reject("wrong_posting") }
+        }
+        if (direct && property) != has(hits, row) { fail reject("wrong_match") }
+    }
+}
+
+priv fn query(seg: Segment, request: std.json.DocNode, compare: bool)
+    needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+    unique_keys(request)?
+    let .Some(center) = request.get("center") else { fail reject("center") }
+    let .Some(angle) = request.get("radians") else { fail reject("radians") }
+    let .Some(radius) = angle.as_f64() else { fail reject("radians") }
+    let q = cap(pair(center)?.p, radius)?
+    let key = std.bytes.Bytes.new()
+    let fields: u64 = 2
+    if request.get("path") is .Some(path_keys) {
+        if !path_keys.is_array() || path_keys.len() == 0 { fail reject("path") }
+        let it = path_keys.elems()
+        while it.next(path_keys) is .Some(part) {
+            let .Some(name) = part.as_str_bytes() else { fail reject("path") }
+            key_part(mut key, name)
+        }
+        let .Some(value) = request.get("eq") else { fail reject("eq") }
+        scalar(mut key, value)?
+        fields += 2
+    }
+    let limit: u64 = 100
+    if request.get("limit") is .Some(n) {
+        let .Some(count) = n.as_u64() else { fail reject("limit") }
+        limit = count
+        fields += 1
+    }
+    if fields != request.len() { fail reject("query_member") }
+
+    let started = std.perf.now_ns()
+    let spatial = candidates(seg, q)?
+    let keep = if key.len() == 0 { bits(0) } else { filter_rows(seg, key)? }
+    let hits = bits(seg.rows)
+    let total: u64 = 0
+    let tested: u64 = 0
+    let count: u64 = 0
+    let positions: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let g = empty_geometry()
+    out.push_str("{\"ordinals\":[")
+    for i in 0..spatial.words.len() {
+        let pending = spatial.words[i]
+        count += pending.popcount()
+        if key.len() > 0 { pending = pending & keep.words[i] }
+        while pending != 0 {
+            let row = 64 * i + pending.trailing_zeros()
+            pending = pending & (pending - 1)
+            tested += 1
+            decode_geometry(mut g, item(seg.geometry, row)?, false)?
+            positions += g.vertices.len()
+            if matches(q, g) {
+                mark(mut hits, row)?
+                if total < limit {
+                    if total != 0 { out.push_byte(',') }
+                    out.push_u64(word(seg.ordinals, 8 * row))
+                }
+                total += 1
+            }
+        }
+    }
+    let elapsed = std.perf.now_ns() - started
+    if compare { verify(seg, q, key, spatial, keep, hits)? }
+    out.push_str("],\"total\":$total,\"candidates\":$count,\"refined\":$tested,\"vertices\":$positions,\"ns\":$elapsed}\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn queries(seg: Segment, compare: bool)
+    needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(16777216)?
+    let doc = std.json.Doc.new()
+    parse(mut doc, bytes)?
+    let root = doc.root()
+    if root.is_array() {
+        let it = root.elems()
+        while it.next(root) is .Some(request) { query(seg, request, compare)? }
+    } else {
+        query(seg, root, compare)?
+    }
+}
