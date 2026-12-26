@@ -157,19 +157,19 @@ priv fn find_term(terms: Table, key: [u8]) -> [u8] from { terms } fails { Reject
     terms.data[0..0]
 }
 
-priv fn audit_terms(seg: Segment) -> u64 fails { Rejection } {
+priv fn audit_terms(terms: Table, rows: u64) -> u64 fails { Rejection } {
     let count: u64 = 0
-    for i in 0..(seg.terms.offsets.len / 8 - 1) {
-        let record_data = item(seg.terms, i)?
+    for i in 0..(terms.offsets.len / 8 - 1) {
+        let record_data = item(terms, i)?
         let key = term_key(record_data)?
-        if i > 0 && std.bytes.cmp(term_key(item(seg.terms, i - 1)?)?, key) != .Less {
+        if i > 0 && std.bytes.cmp(term_key(item(terms, i - 1)?)?, key) != .Less {
             fail reject("term_order")
         }
         let at = 8 + key.len
         let next: u64 = 0
         while at < record_data.len {
             let row = std.bytes.load_u32_le(record_data, at).to_u64()
-            if row >= seg.rows || row < next { fail reject("term_row") }
+            if row >= rows || row < next { fail reject("term_row") }
             next = row + 1
             count += 1
             at += 4

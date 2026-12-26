@@ -1,6 +1,11 @@
 namespace sphere
 
-priv const HEADER: u64 = 200
+// Eight lengths and eight checksums follow the fixed fields. A
+// configured segment adds the declaration and two lexical sections.
+priv const PLAIN_SECTIONS: u64 = 8
+priv const TEXT_SECTIONS: u64 = 11
+
+priv fn header_len(n: u64) -> u64 { 64 + 16 * n + 8 }
 priv const PROJECTION: u64 = 1
 priv const POLICY: u64 = 1
 
@@ -25,6 +30,7 @@ priv struct Builder {
     envelopes: Column
     cells: std.bytes.Bytes
     terms: Column
+    lexical: Column
 }
 
 priv fn builder() -> Builder {
@@ -34,6 +40,7 @@ priv fn builder() -> Builder {
         envelopes: column()
         cells: std.bytes.Bytes.new()
         terms: column()
+        lexical: column()
     }
 }
 
@@ -49,19 +56,21 @@ priv fn padding(n: u64) -> u64 {
     (8 - n % 8) % 8
 }
 
-priv fn columns(b: Builder) -> [[u8]; 8] from { b } {
+priv fn columns(b: Builder, config: [u8]) -> [[u8]; 11] from { b, config } {
     [
         b.ordinals.view_of(), b.geometry.offsets.view_of(), b.envelopes.offsets.view_of(),
         b.geometry.data.view_of(), b.envelopes.data.view_of(), b.cells.view_of(),
-        b.terms.offsets.view_of(), b.terms.data.view_of()
+        b.terms.offsets.view_of(), b.terms.data.view_of(), config,
+        b.lexical.offsets.view_of(), b.lexical.data.view_of()
     ]
 }
 
-priv fn header(sections: [[u8]; 8], records: u64, scheme: u64) -> std.bytes.Bytes {
-    let len = HEADER
+priv fn header(sections: [[u8]], records: u64, scheme: u64) -> std.bytes.Bytes {
+    let size = header_len(sections.len)
+    let len = size
     for s in sections { len += s.len + padding(s.len) }
-    let out = std.bytes.Bytes.with_capacity(HEADER)
-    out.push_str("SPHERE01")
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str(if sections.len == PLAIN_SECTIONS { "SPHERE01" } else { "SPHERE02" })
     out.push_u64_le(len)
     out.push_u64_le(PROJECTION)
     out.push_u64_le(sections[0].len / 8)
@@ -76,8 +85,13 @@ priv fn header(sections: [[u8]; 8], records: u64, scheme: u64) -> std.bytes.Byte
     out
 }
 
-priv fn assemble(b: Builder, records: u64, scheme: u64) -> std.bytes.Bytes {
-    let sections = columns(b)
+priv fn section_count(config: [u8]) -> u64 {
+    if config.len == 0 { PLAIN_SECTIONS } else { TEXT_SECTIONS }
+}
+
+priv fn assemble(b: Builder, records: u64, scheme: u64, config: [u8]) -> std.bytes.Bytes {
+    let all = columns(b, config)
+    let sections = all[0..section_count(config)]
     let h = header(sections, records, scheme)
     let out = std.bytes.Bytes.with_capacity(word(h, 8))
     out.push_bytes(h)
@@ -103,6 +117,9 @@ priv struct Segment {
     envelopes: Table
     cells: [u8]
     terms: Table
+    lexical: Table
+    config: [u8]
+    stamp: u64
 }
 
 priv fn word(data: [u8], at: u64) -> u64 {
@@ -126,9 +143,14 @@ priv fn item(t: Table, row: u64) -> [u8] from { t } fails { Rejection } {
 }
 
 priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { Rejection } {
-    if data.len < HEADER || std.bytes.cmp(data[0..8], "SPHERE01") != .Equal ||
-        word(data, 8) != data.len || word(data, 16) != PROJECTION || word(data, 56) != POLICY ||
-        word(data, 192) != std.hash.xxh64(data[0..192], 0) {
+    if data.len < 8 { fail reject("segment_header") }
+    let n = if std.bytes.cmp(data[0..8], "SPHERE01") == .Equal { PLAIN_SECTIONS }
+        else if std.bytes.cmp(data[0..8], "SPHERE02") == .Equal { TEXT_SECTIONS }
+        else { fail reject("segment_header") }
+    let size = header_len(n)
+    if data.len < size || word(data, 8) != data.len ||
+        word(data, 16) != PROJECTION || word(data, 56) != POLICY ||
+        word(data, size - 8) != std.hash.xxh64(data[0..size - 8], 0) {
         fail reject("segment_header")
     }
     let rows = word(data, 24)
@@ -136,13 +158,13 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
     let terms = word(data, 40)
     let scheme = word(data, 48)
     if rows > 0xffffffff || rows > records || scheme > 2 { fail reject("segment_counts") }
-    let sections: [[u8]; 8] = [data[0..0]; 8]
-    let at = HEADER
-    for i in 0..8 {
+    let sections: [[u8]; 11] = [data[0..0]; 11]
+    let at = size
+    for i in 0..n {
         let len = word(data, 64 + 8 * i)
         if len > data.len - at { fail reject("section_size") }
         sections[i] = data[at..at + len]
-        if audit && word(data, 128 + i * 8) != std.hash.xxh64(sections[i], 0) {
+        if audit && word(data, 64 + (n + i) * 8) != std.hash.xxh64(sections[i], 0) {
             fail reject("section_checksum")
         }
         at += len
@@ -152,18 +174,25 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
     if at != data.len || sections[0].len != rows * 8 || sections[5].len % 12 != 0 {
         fail reject("segment_size")
     }
+    let exact = table(terms, sections[6], sections[7])?
+    let lexical = if n == TEXT_SECTIONS {
+        if sections[8].len == 0 || sections[9].len < 8 { fail reject("lexical_sections") }
+        table(sections[9].len / 8 - 1, sections[9], sections[10])?
+    } else {
+        table(0, sections[6][0..8], data[0..0])?
+    }
     Segment {
         rows, records, scheme, ordinals: sections[0],
         geometry: table(rows, sections[1], sections[3])?,
         envelopes: table(rows, sections[2], sections[4])?,
         cells: sections[5],
-        terms: table(terms, sections[6], sections[7])?
+        terms: exact, lexical, config: sections[8], stamp: word(data, size - 8)
     }
 }
 
 test "open checks the directory before exposing records" {
     let b = builder()
-    let buf = assemble(b, 0, 0)
+    let buf = assemble(b, 0, 0, "")
     assert open_segment(buf, false)?.rows == 0
     for i in [0u64, 8, 16, 64, 96, 128] {
         buf.set(i, 255)
@@ -171,7 +200,7 @@ test "open checks the directory before exposing records" {
             let _ = open_segment(buf, false)?
             false
         } catch { Rejection { .. } => true }
-        buf = assemble(b, 0, 0)
+        buf = assemble(b, 0, 0, "")
     }
 }
 
@@ -189,7 +218,14 @@ priv fn read_envelope(mut doc: std.json.Doc, env: [u8]) fails { Rejection } {
 priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
     let prev: u64 = 0
     let expected: u64 = 0
-    let actual = if dump { 0u64 } else { audit_terms(seg)? }
+    let actual = if dump { 0u64 } else { audit_terms(seg.terms, seg.rows)? }
+    let config: Option<TextConfig> = .None
+    let lexical: u64 = 0
+    let postings: u64 = 0
+    if !dump && seg.config.len > 0 {
+        config = .Some(read_config(seg.config)?)
+        lexical = audit_terms(seg.lexical, seg.rows)?
+    }
     let terms: u64 = 0
     let keys: Vec<Vec<u8>> = []
     let g = empty_geometry()
@@ -213,10 +249,14 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
             topology(g)?
             property_keys(mut keys, doc.root())?
             terms += audit_keys(seg.terms, mut keys, row)?
+            if config is .Some(c) {
+                text_keys(mut keys, doc.root(), c)?
+                postings += audit_keys(seg.lexical, mut keys, row)?
+            }
             if seg.scheme != 0 { expected += audit_postings(seg, g, row)? }
         }
     }
-    if actual != terms { fail reject("term_count") }
+    if actual != terms || lexical != postings { fail reject("term_count") }
     if !dump && expected != seg.cells.len / 12 { fail reject("cell_count") }
     if dump && out.len() > 0 { std.sys.Stdio.write_out(out)? }
 }
@@ -234,7 +274,7 @@ test "access checks interior offsets even without a full audit" {
 }
 
 test "a truncated mapping is not a segment" {
-    let buf = assemble(builder(), 0, 0)
+    let buf = assemble(builder(), 0, 0, "")
     assert try {
         let _ = open_segment(buf.view_of()[0..buf.len() - 1], false)?
         false

@@ -10,10 +10,12 @@ priv struct Batch {
 // A batch ends at a record boundary. Count rejected records against
 // both limits. An oversized record is consumed without parsing it.
 priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
-    mode: u8, scheme: u64, index: bool, stream: bool) -> Batch
+    mode: u8, scheme: u64, index: bool, stream: bool, config: Option<TextConfig>) -> Batch
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
     let b = builder()
     let terms = dictionary()
+    let lexical = dictionary()
+    let analyzed: Vec<Vec<u8>> = []
     let cells: Vec<Posting> = []
     let keys: Vec<Vec<u8>> = []
     let doc = std.json.Doc.new()
@@ -32,9 +34,11 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
             admit(mut doc, mut g, input[at..end])?
             if g.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
             property_keys(mut keys, doc.root())?
+            if config is .Some(c) { text_keys(mut analyzed, doc.root(), c)? }
             if index {
                 let id = (row - base - counts[0] - 1).to_u32()
                 for key in keys { post(mut terms, key, id) }
+                for key in analyzed { post(mut lexical, key, id) }
                 post_geometry(mut cells, g, id, scheme)
                 append(mut b, row, doc.root(), g, mode)
             }
@@ -54,7 +58,8 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
         if row - base - counts[0] > 0xffffffff { fail reject("too_many_rows") }
         write_terms(mut b.terms, terms)
         write_cells(mut b.cells, mut cells)
-        data = assemble(b, row, scheme)
+        write_terms(mut b.lexical, lexical)
+        data = assemble(b, row, scheme, declaration(config))
     }
     Batch { next: at, counts, errors: move errors, data: move data }
 }
@@ -70,7 +75,7 @@ priv fn store_segment(dir: str, mut inv: Inventory, data: [u8], base: u64) -> En
     let seg = open_segment(data, false)?
     let key = reserve_name(dir, mut inv)?
     write_new(filename(dir, inv.directory, key), data)?
-    let file = Artifact { key, bytes: data.len, stamp: word(data, 192) }
+    let file = Artifact { key, bytes: data.len, stamp: seg.stamp }
     Entry { file, mask: absent(), base, end: seg.records, rows: seg.rows, deleted: 0 }
 }
 
@@ -101,7 +106,7 @@ priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
     let at: u64 = 0
     while at < data.len {
         let base = inv.records
-        let b = build_batch(data, at, base, r.batch, r.budget, E7, ANCHOR, true, false)?
+        let b = build_batch(data, at, base, r.batch, r.budget, E7, ANCHOR, true, false, inv.text)?
         source.update(data[at..b.next])
         at = b.next
         let accepted = b.counts[1] + b.counts[2] + b.counts[3]
