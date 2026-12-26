@@ -3,7 +3,7 @@
 Sphere indexes GeoJSON Text Sequences in immutable geographic segments.
 Its coordinates describe a unit sphere. A search intersects a closed spherical
 cap with the indexed features and can require equality at a property path.
-A directory can also index words on selected property paths. A join finds
+A directory can index words and numeric ranges on selected paths. A join finds
 features in the same directory that intersect or lie within a given
 distance of each other.
 
@@ -22,6 +22,7 @@ python3 tests/lifecycle.py ./sphere
 python3 tests/join.py ./sphere
 python3 tests/lexical.py ./sphere
 python3 tests/proximity.py ./sphere
+python3 tests/numeric.py ./sphere
 python3 tests/recovery.py blood
 ```
 
@@ -88,10 +89,11 @@ input length, checksum and limits against the receipt. A new token requests
 another copy, even when the bytes are identical.
 
 Query, join and delete requests on standard input are limited to 16 MiB.
-A directory query returns `matches` in source order, the exact `total`, and
-statistics for each segment. The limit applies to the entire result. Each
-match gives its one-based input `ordinal`, a `segment` key, a zero-based local
-`row` and the feature's `id` if present. Ordinals continue across adds and
+A directory query returns `matches` in source order and the exact `total`.
+A cap query without text or a numeric range reports per-segment counts.
+The limit applies to the entire result. Each match gives its one-based
+input `ordinal`, a `segment` key, a zero-based local `row` and the feature's
+`id` if present. Ordinals continue across adds and
 count rejections. They do not change when rows are deleted or segments are
 merged. A feature identifier need not be unique.
 
@@ -118,7 +120,7 @@ segment and for the old files on disk. Use smaller runs to limit memory.
 The old addresses expire when their segment is replaced. Collection lists
 unreferenced files by key. Only `gc apply` removes them.
 
-### Distance and text declarations
+### Directory declarations
 
 Every directory supports angular distances. To use lengths as well,
 declare the radius of the sphere in metres when creating the directory.
@@ -128,6 +130,7 @@ There is no default radius. For example:
 cat > settings.json <<'EOF'
 {
   "distance": {"radius_metres": 6371000},
+  "numeric": {"paths":[["population"],["measurements","height"]]},
   "text": {"analyzer":"unicode18-v1","policy":"osa-v1","paths":[["name"]]}
 }
 EOF
@@ -135,16 +138,60 @@ EOF
 ./sphere db regions add input.geojsonseq import1
 ```
 
-Either member may be omitted. The radius must be positive and finite.
+Supply one or more members, or omit the file altogether. The radius
+must be positive and finite.
 It assigns a scale to the unit sphere, not an ellipsoid. The directory
 and each segment retain the declaration. Changing it requires a rebuild.
 The original text declaration without an enclosing `text` member is
 also accepted.
 
+### Numeric ranges
+
+Use `range` in a directory query or on either side of a join. For example,
+find towns with a recorded population from 1,000 through 5,000:
+
+```sh
+./sphere db regions query <<'EOF'
+{
+  "path": ["place"], "eq": "town",
+  "range": {"path": ["population"], "gte": 1000, "lte": 5000}
+}
+EOF
+```
+
+Each range names a declared numeric path. Give a lower bound (`gt` or
+`gte`), an upper bound (`lt` or `lte`), or both. The forms ending in
+`e` include equality. A lower bound greater than the upper bound is an
+error. Equal bounds with either end open give an empty result.
+
+Use JSON numbers, not strings. A number at a declared path has one
+posting list for both equality and range selection. Both use the
+decimal digits as written, so `3.308e3` equals `3308`, and
+`9007199254740992` and `9007199254740993` are distinct. For numbers at
+these paths and their query bounds, the explicit exponent must have
+magnitude at most one billion, even for zero. Missing properties,
+strings such as `"3308"`, booleans and null do not match a range.
+
+Arrays do not advance the path. A single value must meet both bounds.
+For example, `[5,20,20]` does not match the interval from 10 through
+15. It matches the interval from 5 through 20 once. Separate conditions
+apply to the row, so the same array can satisfy both `eq: 5` and a
+range above 10. Each selector accepts at most one range.
+
+The response reports `range`, or `left_range` and `right_range` in a
+join. The counts `values` and `postings` measure the physical lists
+and entries visited, including deleted entries and repeated values
+in different segments. The `live_rows` count is distinct within the
+range before the other conditions. The time `ns` covers the range
+lookups and forming that set. A range alone needs no geometry reads.
+With a cap, `geometry_decodes` counts features examined for the cap.
+If the query also has text, that count appears under `text` instead.
+Use `verify` to compare selection with a scan of the stored features.
+
 ### Text membership
 
 To index words, give `init` a JSON file listing the property paths to
-analyze. Without a text declaration, property conditions use equality.
+analyze. Other property paths still support ordinary equality.
 
 ```sh
 echo '{"analyzer":"unicode18-v1","policy":"osa-v1","paths":[["name"],["label"]]}' > text.json
@@ -184,14 +231,14 @@ scalars, one for three to five, and two for six or more. Count insertions,
 deletions, substitutions and adjacent swaps by optimal string alignment.
 The length is that of the folded query word, not the stored word.
 
-Use `text` alone, with an exact condition, with a spherical cap, or with
-both. Either side of a join can use `text` alone or with an exact condition.
+Use `text` alone or with an exact condition, a numeric range or both.
+A directory query may also include a spherical cap.
 For each text condition, supply two positive limits:
 
 * `max_expansions` counts distinct matching dictionary words with a live
   posting on the path, across all segments and query words.
 * `max_candidates` counts live rows that pass the posting conjunction,
-  any exact condition and the cap test, before checking stored strings.
+  any exact condition, numeric range and cap test before checking strings.
   A join partner does not reduce this count.
 
 Exceeding either limit fails the request, even if the output limit is
@@ -258,7 +305,8 @@ computed from projected coordinates may differ in the last bits from
 the angle suggested by the input degrees.
 
 Supply an object or an array of objects. Each request needs `relation` and
-`left`. Each side accepts an exact property condition, text or both.
+`left`. Each side accepts an exact property condition, text, a numeric
+range or a combination of these.
 A row never matches itself. Distinct rows may have the same `id`.
 
 * With both conditions, each pair has a `left` and a `right` match in the
