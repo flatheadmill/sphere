@@ -277,6 +277,7 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
     let config: Option<TextConfig> = .None
     let fields = property_fields(.None, .None)?
     let groups: Option<Vec<GroupConfig>> = .None
+    let tables: Vec<Group> = []
     let actual_children: u64 = 0
     let children: u64 = 0
     let lexical: u64 = 0
@@ -287,6 +288,7 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
         for id in 0..fields.groups.len() {
             let group = read_group(seg.groups, id, seg.rows)?
             actual_children += audit_terms(group.terms, group.count)?
+            tables.push(group)
         }
         groups = move c.groups
         config = move c.text
@@ -318,7 +320,7 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
             terms += audit_keys(seg.terms, mut keys, row)?
             if groups is .Some(list) {
                 for id in 0..list.len() {
-                    let group = read_group(seg.groups, id, seg.rows)?
+                    let group = tables[id]
                     let (a, b) = span_of(group, row)?
                     let rows = observations(doc.root(), list[id])?
                     if b - a != rows.len() { fail reject("group_length") }

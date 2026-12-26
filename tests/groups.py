@@ -111,6 +111,15 @@ def storage():
          batch=100, rejected=len(dead))
     assert compact == segment().read_bytes()
 
+    # Swapping children changes the interpretation of every posting.
+    load("normal", [dict(tags=[school])], dict(groups=[tags]))
+    normal = segment().read_bytes()
+    load("reverse", [dict(tags=[school])], dict(groups=[dict(tags, children=tags["children"][::-1])]))
+    file = segment()
+    assert len(normal) == file.stat().st_size
+    file.write_bytes(normal)
+    db("inspect", error="segment_config")
+
     # No terms are lost when a row is empty, but all later boundaries move.
     rows = [{}, dict(tags=[{}, {}]), {}, dict(tags=[school]), {}, dict(tags=[school, school]), {}]
     load("empty-rows", rows, dict(groups=[tags]), batch=10)
@@ -233,6 +242,12 @@ def selection():
                    error="text_candidates")
             db("join", req=dict(q, right=has(scope(history, dict(child="year", gt=1, lt=0)))),
                error="range_inverted")
+    db("delete", req=[i for i in range(1, len(rows)+1) if i not in deleted])
+    db("merge")
+    db("audit")
+    empty, = db("inspect")
+    assert not empty["entries"]
+    assert db("verify", req=has(same, both))[0]["total"] == 0
 
 
 def invalid():
