@@ -21,15 +21,26 @@ priv fn record(mut doc: std.json.Doc, bytes: [u8]) fails { Rejection } {
     parse(mut doc, bytes[1..bytes.len])?
 }
 
+priv fn admit(mut doc: std.json.Doc, mut g: Geometry, bytes: [u8]) fails { Rejection } {
+    record(mut doc, bytes)?
+    feature(mut g, doc.root())?
+    topology(g)?
+}
+
 priv fn scan(data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let doc = std.json.Doc.new()
+    let g = empty_geometry()
     let row: u64 = 0
+    let counts: [u64; 4] = [0; 4]
     let errors: u64 = 0
     let at: u64 = 0
     while at < data.len {
         row += 1
         let end = std.bytes.find_byte(data, at + 1, data.len, 30)
-        record(mut doc, data[at..end]) catch {
+        try {
+            admit(mut doc, mut g, data[at..end])?
+            counts[g.kind.to_u64()] += 1
+        } catch {
             Rejection { reason } => {
                 errors += 1
                 std.sys.Stdio.write_err_bytes("{\"ordinal\":$row,\"reason\":\"$reason\"}\n")?
@@ -37,7 +48,10 @@ priv fn scan(data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
         }
         at = end
     }
-    std.sys.Stdio.write_out("{\"records\":$row,\"rejected\":$errors}\n")?
+    let p = counts[1]
+    let l = counts[2]
+    let a = counts[3]
+    std.sys.Stdio.write_out("{\"records\":$row,\"rejected\":$errors,\"points\":$p,\"lines\":$l,\"areas\":$a}\n")?
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {

@@ -1,0 +1,48 @@
+namespace sphere
+
+priv fn verdict(geometry: str) -> str {
+    let doc = std.json.Doc.new()
+    let g = empty_geometry()
+    try {
+        admit(mut doc, mut g, "\x1e{\"type\":\"Feature\",\"properties\":{},\"geometry\":$geometry}\n")?
+        "ok"
+    } catch {
+        Rejection { reason } => reason.clone()
+    }
+}
+
+priv fn area(coords: str) -> str {
+    verdict("{\"type\":\"MultiPolygon\",\"coordinates\":$coords}")
+}
+
+test "check the feature before indexing any value" {
+    assert verdict("null") == "expected_geometry"
+    assert verdict(r#"{"type":"Point","coordinates":[0,0,3]}"#) == "position_arity"
+    assert verdict(r#"{"type":"Point","coordinates":[181,0]}"#) == "coordinate_range"
+    assert verdict(r#"{"type":"Point","coordinates":[null,1]}"#) == "coordinate_number"
+    assert verdict(r#"{"type":"Point","type":"Point","coordinates":[0,0]}"#) == "duplicate_key"
+    assert verdict(r#"{"type":"Polygon","coordinates":[]}"#) == "unsupported_geometry"
+    assert verdict(r#"{"type":"LineString","coordinates":[[180,1],[-180,1]]}"#) == "zero_edge"
+    assert verdict(r#"{"type":"LineString","coordinates":[[0,0],[180,0]]}"#) == "unsupported_extent"
+    assert verdict(r#"{"type":"LineString","coordinates":[[179,1],[-179,1]]}"#) == "ok"
+}
+
+test "ring order and closure refer to the spherical geometry" {
+    assert area("[[[[0,0],[4,0],[0,4],[0,1]]]]") == "open_ring"
+    assert area("[[[[0,0],[0,4],[4,0],[0,0]]]]") == "winding"
+    assert area("[[[[0,0],[4,4],[0,4],[4,0],[0,0]]]]") == "self_intersection"
+    assert area("[[[[179,0],[-179,0],[-179,1],[179,0]]]]") == "ok"
+    assert area("[[[[0,89],[120,89],[-120,89],[0,89]]]]") == "ok"
+}
+
+test "distinguish a member inside a hole from overlapping material" {
+    let shell = "[[0,0],[8,0],[8,8],[0,8],[0,0]]"
+    let hole = "[[1,1],[1,6],[6,6],[6,1],[1,1]]"
+    let island = "[[2,2],[3,2],[3,3],[2,2]]"
+    assert area("[[$shell,$hole],[$island]]") == "ok"
+    assert area("[[$shell],[$island]]") == "overlapping_members"
+    assert area("[[$shell,[[9,1],[9,2],[10,2],[9,1]]]]") == "outside_hole"
+    assert area("[[$shell,$hole,[[2,2],[3,3],[3,2],[2,2]]]]") == "nested_holes"
+    assert area("[[$shell,[[0,0],[1,2],[2,1],[0,0]]]]") == "ring_contact"
+    assert area("[[$shell,[[7,2],[7,4],[9,2],[7,2]]]]") == "ring_crossing"
+}

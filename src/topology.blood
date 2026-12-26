@@ -1,0 +1,170 @@
+namespace sphere
+
+priv fn dx(a: V, b: V) -> f64 {
+    compare_ratio(a.x, a.z, b.x, b.z)
+}
+
+priv fn dy(a: V, b: V) -> f64 {
+    compare_ratio(a.y, a.z, b.y, b.z)
+}
+
+priv fn before(a: V, b: V) -> bool {
+    let x = dx(a, b)
+    x < 0.0 || (x == 0.0 && dy(a, b) < 0.0)
+}
+
+priv fn between(a: V, b: V, p: V) -> bool {
+    if before(a, b) { !before(p, a) && !before(b, p) }
+    else { !before(p, b) && !before(a, p) }
+}
+
+priv fn following(r: Ring, i: u64) -> u64 {
+    if i + 1 == r.end { r.start } else { i + 1 }
+}
+
+// Count a crossing at the lower end of an edge, never at its upper end.
+// A location of zero denotes the boundary.
+priv fn locate(points: Vec<V>, r: Ring, p: V) -> i32 {
+    if p.z <= 0.0 { return -1 }
+    let inside = false
+    for i in r.start..r.end {
+        let a = points[i]
+        let b = points[following(r, i)]
+        let u = dy(a, p)
+        let v = dy(b, p)
+        if (u > 0.0) != (v > 0.0) {
+            let d = side(a, b, p)
+            if d == 0.0 { return 0 }
+            if (d > 0.0) == (v > 0.0) { inside = !inside }
+        } else if u == 0.0 && v == 0.0 && between(a, b, p) {
+            return 0
+        }
+    }
+    if inside { 1 } else { -1 }
+}
+
+@derive(Copy)
+priv struct Edge {
+    a: u64
+    b: u64
+    ring: u64
+    left: f64
+    right: f64
+    bottom: f64
+    top: f64
+}
+
+priv fn edge(points: Vec<V>, i: u64, j: u64, ring: u64) -> Edge {
+    let a = points[i]
+    let b = points[j]
+    let x = a.x / a.z
+    let y = a.y / a.z
+    let u = b.x / b.z
+    let v = b.y / b.z
+    Edge { a: i, b: j, ring, left: x.min(u), right: x.max(u), bottom: y.min(v), top: y.max(v) }
+}
+
+priv fn contact(a: V, b: V, c: V, d: V, same: bool) fails { Rejection } {
+    let u = side(a, b, c)
+    let v = side(a, b, d)
+    if u * v > 0.0 { return }
+    let s = side(c, d, a)
+    let t = side(c, d, b)
+    if s * t > 0.0 { return }
+    if u == 0.0 || v == 0.0 || s == 0.0 || t == 0.0 {
+        if (u == 0.0 && between(a, b, c)) || (v == 0.0 && between(a, b, d)) ||
+            (s == 0.0 && between(c, d, a)) || (t == 0.0 && between(c, d, b)) {
+            if same { fail reject("self_intersection") }
+            fail reject("ring_contact")
+        }
+    } else if (u > 0.0) != (v > 0.0) && (s > 0.0) != (t > 0.0) {
+        if same { fail reject("self_intersection") }
+        fail reject("ring_crossing")
+    }
+}
+
+// The chart makes each edge a straight segment. Rounded endpoints
+// suffice for closed boxes since rounding preserves their order.
+priv fn crossings(points: Vec<V>, rings: Vec<Ring>) fails { Rejection } {
+    let edges: Vec<Edge> = Vec.with_capacity(points.len())
+    for k in 0..rings.len() {
+        let r = rings[k]
+        for i in r.start..r.end {
+            let j = following(r, i)
+            let a = points[i]
+            let b = points[j]
+            let c = points[following(r, j)]
+            if side(a, b, c) == 0.0 && !between(a, c, b) { fail reject("folded_edge") }
+            edges.push(edge(points, i, j, k))
+        }
+    }
+    edges.sort_unstable_by { a, b =>
+        if a.left < b.left { .Less } else if a.left > b.left { .Greater } else { .Equal }
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        for j in (i + 1)..edges.len() {
+            let f = edges[j]
+            if f.left > e.right { break }
+            if e.top < f.bottom || f.top < e.bottom || e.a == f.b || e.b == f.a { continue }
+            contact(points[e.a], points[e.b], points[f.a], points[f.b], e.ring == f.ring)?
+        }
+    }
+}
+
+priv fn check_ring(points: Vec<V>, r: Ring) fails { Rejection } {
+    let i = r.start
+    for j in (r.start + 1)..r.end {
+        if before(points[j], points[i]) { i = j }
+    }
+    let prev = if i == r.start { r.end - 1 } else { i - 1 }
+    let d = side(points[prev], points[i], points[following(r, i)])
+    if d == 0.0 { fail reject("flat_ring") }
+    if (d > 0.0) != r.shell { fail reject("winding") }
+}
+
+// With simple disjoint boundaries, one vertex settles nesting. Another
+// member may lie in a hole but not in the material around that hole.
+priv fn nesting(points: Vec<V>, rings: Vec<Ring>) fails { Rejection } {
+    let owner: u64 = 0
+    for i in 0..rings.len() {
+        let r = rings[i]
+        check_ring(points, r)?
+        let p = points[r.start]
+        if r.shell {
+            owner = i
+            let inside = false
+            for j in 0..rings.len() {
+                if rings[j].shell {
+                    if inside { fail reject("overlapping_members") }
+                    inside = j != i && locate(points, rings[j], p) > 0
+                } else if inside && locate(points, rings[j], p) > 0 {
+                    inside = false
+                }
+            }
+            if inside { fail reject("overlapping_members") }
+        } else {
+            if locate(points, rings[owner], p) < 0 { fail reject("outside_hole") }
+            for j in (owner + 1)..rings.len() {
+                if rings[j].shell { break }
+                if j != i && locate(points, rings[j], p) > 0 { fail reject("nested_holes") }
+            }
+        }
+    }
+}
+
+priv fn topology(g: Geometry) fails { Rejection } {
+    if g.kind == POINT { return }
+    let anchor = g.vertices[0].p
+    let f = face(anchor)
+    let points: Vec<V> = Vec.with_capacity(g.vertices.len())
+    for v in g.vertices {
+        let p = chart(f, v.p)
+        if dot(anchor, v.p) < 0.5 || p.z < 0.25 { fail reject("unsupported_extent") }
+        points.push(p)
+    }
+    if g.kind == AREA {
+        crossings(points, g.rings)?
+        nesting(points, g.rings)?
+    }
+}
