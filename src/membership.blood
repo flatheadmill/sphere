@@ -71,6 +71,7 @@ priv struct Selector {
     key: std.bytes.Bytes
     text: Option<TextPlan>
     range: Option<Interval>
+    scopes: Vec<Scope>
     window: Option<Cap>
     limit: u64
 }
@@ -79,6 +80,8 @@ priv struct Selection {
     rows: Vec<Bits>
     text: Option<TextStats>
     range: Option<RangeStats>
+    scopes: Vec<ScopeStats>
+    geometry_decodes: u64
 }
 
 priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, query: bool)
@@ -92,6 +95,11 @@ priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, qu
     let range: Option<Interval> = .None
     if n.get("range") is .Some(r) {
         range = .Some(interval(fields, r)?)
+        count += 1
+    }
+    let scopes: Vec<Scope> = []
+    if n.get("exists") is .Some(list) {
+        scopes = row_scopes(inv, list, fields)?
         count += 1
     }
     let text: Option<TextPlan> = .None
@@ -115,7 +123,7 @@ priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, qu
         }
     }
     if n.len() != count { fail reject(if query { "query_member" } else { "condition" }) }
-    Selector { key: move key, text: move text, range: move range, window, limit }
+    Selector { key: move key, text: move text, range: move range, scopes: move scopes, window, limit }
 }
 
 // A stored token may satisfy several distinct query tokens.
@@ -272,8 +280,8 @@ priv fn verify_strings(mut stats: TextStats, plan: TextPlan, seg: Segment, mut r
 
 // The verify command reads the properties and geometry directly.
 // It does not use either term table to decide which rows to check.
-priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits, fields: PropertyFields)
-    fails { Rejection } {
+priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
+    fields: PropertyFields, groups: Option<Vec<GroupConfig>>) fails { Rejection } {
     let doc = std.json.Doc.new()
     let g = empty_geometry()
     let keys: Vec<Vec<u8>> = []
@@ -286,6 +294,10 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits, f
         read_envelope(mut doc, item(seg.envelopes, row)?)?
         let hit = true
         if plan.text is .Some(t) { hit = stored_match(t, doc.root(), mut stats)? }
+        if hit && plan.scopes.len() > 0 {
+            let .Some(list) = groups else { fail reject("groups_unconfigured") }
+            hit = stored_scopes(plan.scopes.view_of(), list.view_of(), doc.root())?
+        }
         if hit && (plan.key.len() != 0 || plan.range is .Some(_)) {
             property_keys(mut keys, doc.root(), fields)?
             let exact = plan.key.len() == 0
@@ -319,6 +331,7 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
     let started = std.perf.now_ns()
     let work = Expansion { seen: Map.new(), excess_rows: false, stats: std.Default.default() }
     let numeric: RangeStats = std.Default.default()
+    let scopes: Vec<ScopeStats> = Vec.filled(plan.scopes.len(), std.Default.default())
     let rows: Vec<Bits> = []
     for i in 0..inv.entries.len() {
         let seg = member(maps, i)?
@@ -331,8 +344,15 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
                 keep = move exact
                 apply_mask(mut keep, mask)
             } else {
-                for j in 0..keep.words.len() { keep.words[j] = keep.words[j] & exact.words[j] }
+                intersect_rows(mut keep, exact)
             }
+        }
+        for j in 0..plan.scopes.len() {
+            let start = std.perf.now_ns()
+            let parents = scope_rows(seg, mask, plan.scopes[j], mut scopes[j])?
+            scopes[j].ns += std.perf.now_ns() - start
+            if keep.size == 0 { keep = move parents }
+            else { intersect_rows(mut keep, parents) }
         }
         // Even an empty range cannot reduce the number of live words
         // expanded across the directory. Only the row count is local.
@@ -358,11 +378,12 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
     if compare {
         let fields = property_fields(inv.numeric, inv.groups)?
         for i in 0..rows.len() {
-            check_membership(plan, member(maps, i)?, mask_for(maps, i), rows[i], fields)?
+            check_membership(plan, member(maps, i)?, mask_for(maps, i), rows[i], fields, inv.groups)?
         }
     }
     let range: Option<RangeStats> = if plan.range is .Some(_) { .Some(numeric) } else { .None }
-    Selection { rows: move rows, text: move text, range }
+    Selection { rows: move rows, text: move text, range, scopes: move scopes,
+        geometry_decodes: numeric.geometry_decodes }
 }
 
 priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection, limit: u64)
@@ -380,6 +401,14 @@ priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection
     if selected.range is .Some(r) {
         out.push_str(",\"range\":")
         out.push_str(std.json.encode(r))
+    }
+    if selected.scopes.len() != 0 {
+        out.push_str(",\"exists\":")
+        out.push_str(std.json.encode(selected.scopes))
+        if selected.range is .None && selected.text is .None {
+            out.push_str(",\"geometry_decodes\":")
+            out.push_u64(selected.geometry_decodes)
+        }
     }
     out.push_str(",\"matches\":[")
     let count: u64 = 0

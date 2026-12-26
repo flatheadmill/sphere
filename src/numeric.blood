@@ -67,6 +67,10 @@ priv fn interval(fields: PropertyFields, n: std.json.DocNode) -> Interval fails 
     let path = std.bytes.Bytes.new()
     read_path(mut path, p)?
     let .Some(id) = field_number(fields, path) else { fail reject("range_path") }
+    field_interval(id, n)?
+}
+
+priv fn field_interval(id: u32, n: std.json.DocNode) -> Interval fails { Rejection } {
     let exclude_lower = n.get("gt") is .Some(_)
     let include_upper = n.get("lte") is .Some(_)
     let start = std.bytes.Bytes.new()
@@ -119,15 +123,14 @@ priv fn numeric_key(key: [u8]) -> bool {
 
 // Each list represents one value. Form the union before intersecting
 // with any other condition, even another condition on this same path.
-priv fn range_rows(seg: Segment, mask: [u8], plan: Interval, mut stats: RangeStats)
-    -> Bits fails { Rejection } {
-    let started = std.perf.now_ns()
-    let rows = bits(seg.rows)
+priv fn scan_interval(terms: Table, count: u64, mask: [u8], plan: Interval,
+    mut rows: Bits, mut stats: RangeStats) fails { Rejection } {
     if std.bytes.cmp(plan.start, plan.end) == .Less {
-        let first = lower_term(seg.terms, plan.start)?
-        let end = lower_term(seg.terms, plan.end)?
+        let first = lower_term(terms, plan.start)?
+        let end = lower_term(terms, plan.end)?
+        if first < end && rows.size == 0 { rows = bits(count) }
         for i in first..end {
-            let data = item(seg.terms, i)?
+            let data = item(terms, i)?
             let key = term_key(data)?
             if !numeric_key(key) || !in_range(plan, key) {
                 fail reject("numeric_key")
@@ -136,7 +139,7 @@ priv fn range_rows(seg: Segment, mask: [u8], plan: Interval, mut stats: RangeSta
             let at = 8 + key.len
             while at < data.len {
                 let row = std.bytes.load_u32_le(data, at).to_u64()
-                if row >= seg.rows { fail reject("posting_row") }
+                if row >= count { fail reject("posting_row") }
                 stats.postings += 1
                 if !masked(mask, row) && !has(rows, row) {
                     mark(mut rows, row)?
@@ -146,6 +149,13 @@ priv fn range_rows(seg: Segment, mask: [u8], plan: Interval, mut stats: RangeSta
             }
         }
     }
+}
+
+priv fn range_rows(seg: Segment, mask: [u8], plan: Interval, mut stats: RangeStats)
+    -> Bits fails { Rejection } {
+    let started = std.perf.now_ns()
+    let rows = bits(seg.rows)
+    scan_interval(seg.terms, seg.rows, mask, plan, mut rows, mut stats)?
     stats.ns += std.perf.now_ns() - started
     move rows
 }

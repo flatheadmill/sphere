@@ -111,6 +111,8 @@ priv struct JoinResult {
     right_text: Option<TextStats>
     left_range: Option<RangeStats>
     right_range: Option<RangeStats>
+    left_exists: Vec<ScopeStats>
+    right_exists: Vec<ScopeStats>
 }
 
 priv fn remember(mut result: JoinResult, a: Address) fails { Rejection } {
@@ -402,6 +404,14 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
         out.push_str(",\"right_range\":")
         out.push_str(std.json.encode(r))
     }
+    if result.left_exists.len() != 0 {
+        out.push_str(",\"left_exists\":")
+        out.push_str(std.json.encode(result.left_exists))
+    }
+    if result.right_exists.len() != 0 {
+        out.push_str(",\"right_exists\":")
+        out.push_str(std.json.encode(result.right_exists))
+    }
     out.push_str("}\n")
     std.sys.Stdio.write_out(out)?
 }
@@ -453,14 +463,15 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
     // in request order before choosing the driving direction.
     let l = select_rows(inv, maps, left_plan, false)?
     let selected_left = std.perf.now_ns()
-    let r = Selection { rows: [], text: .None, range: .None }
+    let r = Selection { rows: [], text: .None, range: .None, scopes: [], geometry_decodes: 0 }
     if right_plan is .Some(p) { r = select_rows(inv, maps, p, false)? }
     let selected_right = std.perf.now_ns()
     let parts: Vec<JoinSegment> = []
     let result = JoinResult {
         stats: std.Default.default(), total: 0, best: std.BinaryHeap.new(), rows: [], seen: [],
         left_text: move l.text, right_text: move r.text,
-        left_range: l.range, right_range: r.range
+        left_range: l.range, right_range: r.range,
+        left_exists: move l.scopes, right_exists: move r.scopes
     }
     result.stats.left_ns = selected_left - started
     if !plan.self_join { result.stats.right_ns = selected_right - selected_left }

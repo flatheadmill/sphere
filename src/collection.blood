@@ -28,7 +28,8 @@ priv fn write_match(mut out: std.bytes.Bytes, mut doc: std.json.Doc, seg: Segmen
 priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode, compare: bool)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
     let fields = property_fields(inv.numeric, inv.groups)?
-    if request.get("text") is .Some(_) || request.get("range") is .Some(_) {
+    if request.get("text") is .Some(_) || request.get("range") is .Some(_) ||
+        request.get("exists") is .Some(_) {
         unique_keys(request)?
         let plan = selector(inv, request, fields, true)?
         let selected = select_rows(inv, maps, plan, compare)?

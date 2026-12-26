@@ -1,0 +1,222 @@
+namespace sphere
+
+priv struct Scope {
+    group: u64
+    exact: Vec<Vec<u8>>
+    ranges: Vec<Interval>
+}
+
+priv fn row_scope(n: std.json.DocNode, groups: [GroupConfig], fields: PropertyFields)
+    -> Scope fails { Rejection } {
+    let .Some(p) = n.get("path") else { fail reject("group_path") }
+    let path = std.bytes.Bytes.new()
+    read_path(mut path, p)?
+    let id: u64 = 0
+    while id < groups.len && std.bytes.cmp(fields.groups[id], path) != .Equal { id += 1 }
+    if id == groups.len { fail reject("group_path") }
+    if n.len() != 2 { fail reject("scope") }
+    if n.get("any") is .Some(any) {
+        if any.as_bool() != .Some(true) { fail reject("scope") }
+        return Scope { group: id, exact: [], ranges: [] }
+    }
+    let .Some(all) = n.get("all") else { fail reject("scope") }
+    if !all.is_array() || all.len() == 0 { fail reject("scope") }
+    let exact: Vec<Vec<u8>> = []
+    let ranges: Vec<Interval> = []
+    let children = groups[id].children.view_of()
+    let it = all.elems()
+    while it.next(all) is .Some(leaf) {
+        let .Some(name) = leaf.get("child") else { fail reject("child") }
+        let .Some(s) = name.as_str() else { fail reject("child") }
+        let i: u64 = 0
+        while i < children.len && children[i].name != s { i += 1 }
+        if i == children.len { fail reject("child") }
+        if leaf.get("eq") is .Some(v) {
+            if leaf.len() != 2 { fail reject("child_members") }
+            let key = child_key(i.to_u32(), children[i], v)?
+            exact.push(key.into_vec())
+        } else {
+            if children[i].kind != "number" { fail reject("child_range") }
+            ranges.push(field_interval(i.to_u32(), leaf)?)
+        }
+    }
+    Scope { group: id, exact: move exact, ranges: move ranges }
+}
+
+priv fn row_scopes(inv: Inventory, n: std.json.DocNode, fields: PropertyFields)
+    -> Vec<Scope> fails { Rejection } {
+    let .Some(list) = inv.groups else { fail reject("groups_unconfigured") }
+    if !n.is_array() || n.len() == 0 { fail reject("exists") }
+    let scopes: Vec<Scope> = []
+    let it = n.elems()
+    while it.next(n) is .Some(child) {
+        scopes.push(row_scope(child, list.view_of(), fields)?)
+    }
+    move scopes
+}
+
+// Verification reads an object at a time without using observation
+// numbers or their index. Every condition must hold on that object.
+priv fn matches_observation(plan: Scope, row: Observation) -> bool {
+    for exact in plan.exact {
+        let found = for key in row.keys {
+            if std.bytes.cmp(key, exact) == .Equal { break true }
+        } else { false }
+        if !found { return false }
+    }
+    for interval in plan.ranges {
+        let found = for key in row.keys {
+            if in_range(interval, key) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn stored_scopes(scopes: [Scope], groups: [GroupConfig], root: std.json.DocNode)
+    -> bool fails { Rejection } {
+    for plan in scopes {
+        let rows = observations(root, groups[plan.group])?
+        let found = for row in rows {
+            if matches_observation(plan, row) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+@derive(Copy, Default, std.Json)
+priv struct ScopeStats {
+    lists: u64
+    entries: u64
+    observations: u64
+    parents: u64
+    live_rows: u64
+    ns: u64
+}
+
+// Find the first entry at least target, starting near the previous
+// hit. Both posting lists and parent boundaries are increasing u32s.
+priv fn advance(data: [u8], start: u64, target: u64) -> u64 {
+    let end = data.len / 4
+    let lo = start
+    let hi = start
+    let step: u64 = 1
+    while hi < end && std.bytes.load_u32_le(data, hi * 4).to_u64() < target {
+        lo = hi + 1
+        hi += step
+        step *= 2
+    }
+    if hi > end { hi = end }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.load_u32_le(data, mid * 4).to_u64() < target { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+@derive(Copy)
+priv struct Projection {
+    end: u64
+    next: u64
+}
+
+priv fn project(mut found: Bits, mut cursor: Projection, group: Group, mask: [u8],
+    observation: u64, mut stats: ScopeStats) fails { Rejection } {
+    if observation >= group.count { fail reject("posting_row") }
+    stats.observations += 1
+    if observation < cursor.end { return }
+    // Equal starts belong to empty parents. Take the last start not
+    // greater than the observation, never the first equal start.
+    let next = advance(group.starts, cursor.next + 1, observation + 1)
+    if next > found.size { fail reject("group_bounds") }
+    let parent = next - 1
+    let (a, b) = span_of(group, parent)?
+    if observation < a || observation >= b { fail reject("group_bounds") }
+    cursor.next = next
+    cursor.end = b
+    stats.parents += 1
+    if !masked(mask, parent) {
+        mark(mut found, parent)?
+        stats.live_rows += 1
+    }
+}
+
+priv fn intersect_rows(mut keep: Bits, other: Bits) {
+    for i in 0..keep.words.len() { keep.words[i] = keep.words[i] & other.words[i] }
+}
+
+// The only set that leaves this scope is a set of live parents.
+// Each observation number belongs to this group's table in this mapping.
+priv fn scope_rows(seg: Segment, mask: [u8], plan: Scope, mut stats: ScopeStats)
+    -> Bits fails { Rejection } {
+    let group = read_group(seg.groups, plan.group, seg.rows)?
+    let found = bits(seg.rows)
+    if plan.exact.len() == 0 && plan.ranges.len() == 0 {
+        for parent in 0..seg.rows {
+            let (a, b) = span_of(group, parent)?
+            if a == b { continue }
+            stats.observations += b - a
+            stats.parents += 1
+            if !masked(mask, parent) {
+                mark(mut found, parent)?
+                stats.live_rows += 1
+            }
+        }
+        return move found
+    }
+
+    let lists: Vec<[u8]> = []
+    for key in plan.exact {
+        let list = find_term(group.terms, key)?
+        if list.len == 0 { return move found }
+        lists.push(list)
+        stats.lists += 1
+        stats.entries += list.len / 4
+    }
+    let selected = bits(0)
+    for interval in plan.ranges {
+        let rows = bits(0)
+        let work: RangeStats = std.Default.default()
+        scan_interval(group.terms, group.count, "", interval, mut rows, mut work)?
+        stats.lists += work.values
+        stats.entries += work.postings
+        if rows.size == 0 { return move found }
+        if selected.size == 0 { selected = move rows }
+        else { intersect_rows(mut selected, rows) }
+    }
+    let cursor = Projection { end: 0, next: 0 }
+    if lists.len() == 0 {
+        for i in 0..selected.words.len() {
+            let pending = selected.words[i]
+            while pending != 0 {
+                let obs = i * 64 + pending.trailing_zeros()
+                pending = pending & (pending - 1)
+                project(mut found, mut cursor, group, mask, obs, mut stats)?
+            }
+        }
+        return move found
+    }
+    // Read the shortest list in order and seek forward in the others.
+    // Equalities alone need no bitset over the observations.
+    lists.sort_unstable_by { a, b => a.len.cmp(b.len) }
+    let positions: Vec<u64> = Vec.filled(lists.len(), 0)
+    let next: u64 = 0
+    for i in 0..(lists[0].len / 4) {
+        let obs = std.bytes.load_u32_le(lists[0], i * 4).to_u64()
+        if obs >= group.count || obs < next { fail reject("term_row") }
+        next = obs + 1
+        if selected.size > 0 && !has(selected, obs) { continue }
+        let hit = for k in 1..lists.len() {
+            let at = advance(lists[k], positions[k], obs)
+            positions[k] = at
+            if at == lists[k].len / 4 { return move found }
+            let other = std.bytes.load_u32_le(lists[k], at * 4).to_u64()
+            if other >= group.count { fail reject("term_row") }
+            if other != obs { break false }
+        } else { true }
+        if hit { project(mut found, mut cursor, group, mask, obs, mut stats)? }
+    }
+    move found
+}

@@ -127,8 +127,126 @@ def storage():
     db("inspect", error="group_bounds")
 
 
+def scope(group, *leaves):
+    return dict(path=group["path"], all=leaves)
+
+
+def any_row(group):
+    return dict(path=group["path"], any=True)
+
+
+def has(*scopes):
+    return dict(exists=scopes)
+
+
+key = dict(child="key", eq="amenity")
+value = dict(child="value", eq="school")
+year = dict(child="year", gte=2020, lt=2021)
+crop = dict(child="crop", eq="corn")
+same = scope(tags, key, value)
+both = scope(history, year, crop)
+
+
+def selection():
+    data = [
+        {}, dict(tags=[]), dict(tags=[{}]), dict(tags=[dict(key="")]),
+        dict(tags=split, data=dict(history=[dict(year=2020, crop="wheat"), dict(year=2021, crop="corn")])),
+        dict(tags=[school], data=dict(history=[corn])), dict(tags=[]),
+        dict(tags=[school, school], data=dict(history=[corn, corn, dict(year=0)])),
+        dict(data=dict(history=[{}])), dict(data=dict(history=[dict(year=2020)])),
+        dict(data=dict(history=[dict(crop="corn")])),
+        dict(data=dict(history=[dict(year=9007199254740993)])), {},
+    ]
+    rows = [dict(p, size=i, name="parks" if i == 5 else "park")
+            for i, p in enumerate(data, 1)]
+    load("selectors", rows)
+    queries = [
+        (has(any_row(tags)), [3, 4, 5, 6, 8]),
+        (has(any_row(history)), [5, 6, 8, 9, 10, 11, 12]),
+        (has(scope(tags, dict(child="key", eq=""))), [4]),
+        (has(same), [6, 8]),
+        (has(scope(tags, value, key, value)), [6, 8]),
+        (has(scope(tags, key), scope(tags, value)), [5, 6, 8]),
+        (has(both), [6, 8]),
+        (has(scope(history, year), scope(history, crop)), [5, 6, 8]),
+        (has(scope(history, dict(child="year", eq=0))), [8]),
+        (has(scope(history, dict(child="year", eq=2020.0))), [5, 6, 8, 10]),
+        (has(scope(history, dict(child="year", gte=2020), dict(child="year", lt=2021))),
+         [5, 6, 8, 10]),
+        (has(scope(history, dict(child="year", gte=2020), dict(child="year", lt=2020))), []),
+        (has(scope(history, dict(child="year", gt=9007199254740992))), [12]),
+        (has(scope(history, dict(child="year", gt=100, lt=101))), []),
+        (has(same, both), [6, 8]),
+        (has(same, scope(history, dict(child="year", lte=0))), [8]),
+        (dict(has(same), center=[5, 0], radians=0.001), [6]),
+    ]
+    words = dict(path=["name"], analyzer="unicode18-v1", query="park", edits="osa-v1",
+                 max_candidates=1, max_expansions=2)
+    combined = dict(has(same, both), text=words, path=["name"], eq="park",
+                    range=dict(path=["size"], gte=6), center=[5, 0], radians=0.001)
+    queries.append((combined, [6]))
+    for step in ["split", "merged", "masked", "compact"]:
+        if step in ["merged", "compact"]:
+            db("merge")
+        if step == "masked":
+            db("delete", req=[1, 6, 10])
+        db("audit")
+        deleted = {1, 6, 10} if step in ["masked", "compact"] else set()
+        for cmd in ["query", "verify"]:
+            answers = db(cmd, req=[q for q, want in queries])
+            assert len(answers) == len(queries)
+            for (q, want), answer in zip(queries, answers):
+                expected = [i for i in want if i not in deleted]
+                got = [x["ordinal"] for x in answer["matches"]]
+                assert got == expected and answer["total"] == len(expected), (step, q, answer)
+            stats, = answers[3]["exists"]
+            assert stats["observations"] == (2 if step == "compact" else 3)
+            assert stats["parents"] == (1 if step == "compact" else 2)
+            assert stats["live_rows"] == (1 if deleted else 2)
+            assert answers[-1]["text"]["candidates"] == (0 if deleted else 1)
+        db("query", req=dict(has(scope(tags, dict(child="key", eq="absent"))),
+                             text=dict(words, max_expansions=1)), error="text_expansions")
+        for drive in ["left", "right"]:
+            near = dict(drive=drive, relation="within", distance=dict(unit="deg", value=2.1))
+            q = dict(near, left=has(same), right=has(both))
+            a, b = db("join", req=[q, dict(near, left=has(same))])
+            assert a["total"] == (0 if deleted else 2)
+            assert b["total"] == (0 if deleted else 1)
+            assert a["left_exists"][0]["live_rows"] == a["right_exists"][0]["live_rows"] == (1 if deleted else 2)
+            q["left"]["text"] = words
+            if not deleted:
+                db("join", req=q, error="text_candidates")
+                db("join", req=dict(q, right=has(scope(history, dict(child="year", gt=99999, lt=100000)))),
+                   error="text_candidates")
+            db("join", req=dict(q, right=has(scope(history, dict(child="year", gt=1, lt=0)))),
+               error="range_inverted")
+
+
+def invalid():
+    load("empty", [])
+    for req, err in [
+        (has(), "exists"), (has(dict(path=["tags"], any=False)), "scope"),
+        (has(dict(same, any=True)), "scope"), (has(scope(tags)), "scope"),
+        (has(dict(same, path=["unknown"])), "group_path"),
+        (has(scope(tags, dict(child="no", eq="a"))), "child"),
+        (has(scope(tags, dict(child="key", eq=3))), "child_string"),
+        (has(scope(tags, dict(child="key", gt=1))), "child_range"),
+        (has(scope(history, dict(child="year", eq="2020"))), "child_number"),
+        (has(scope(history, dict(child="year", gt=2, lte=1))), "range_inverted"),
+        (has(scope(history, dict(child="year", eq=1, lt=2))), "child_members"),
+        (has(scope(history, dict(child="year", gt="1"))), "range_bound"),
+        (has(scope(history, dict(child="year", gte=1, gt=2))), "range_members"),
+    ]:
+        db("query", req=req, error=err)
+        db("join", req=dict(left=has(same), right=req, relation="intersects"), error=err)
+    load("older", [{}], dict(text=text))
+    db("query", req=has(same), error="groups_unconfigured")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     settings = root / "settings"
     storage()
-    print("group admission, boundaries and merge checks passed")
+    selection()
+    invalid()
+    print("group admission, projection, joins, text limits and merge checks passed")
