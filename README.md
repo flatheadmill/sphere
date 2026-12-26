@@ -1,12 +1,12 @@
 # Sphere
 
-Sphere builds a read-only geographic index from a GeoJSON Text Sequence.
+Sphere indexes GeoJSON Text Sequences in immutable geographic segments.
 Its coordinates describe a unit sphere. A search intersects a closed spherical
 cap with the indexed features and can require equality at a property path.
 
 ## Build
 
-Use Blood 0.0.23. The Python integration test uses only the standard library.
+Use Blood 0.0.23. The Python integration tests use only the standard library.
 
 ```sh
 blood load .
@@ -15,9 +15,11 @@ blood check
 blood lint
 blood build --release -o sphere
 python3 tests/segment.py ./sphere
+python3 tests/lifecycle.py ./sphere
+python3 tests/recovery.py blood
 ```
 
-## Use
+## Single segments
 
 ```sh
 ./sphere check input.geojsonseq
@@ -50,6 +52,86 @@ filtering, the number of vertices decoded and the search time in nanoseconds.
 Set `limit` to change the default of 100 returned ordinals. The feature's
 optional `id` need not be unique. Dump reconstructs each admitted feature,
 including its properties, identifier and foreign feature members.
+
+## Directories
+
+Use a directory to add features over time. Each add writes immutable segments
+and publishes the whole set at once. Use a new directory name for `init`.
+
+```sh
+./sphere init places
+./sphere db places add input.geojsonseq import1 50000 67108864
+./sphere db places inspect
+echo '{"center":[-102.55,43.03],"radians":0.001,"limit":10}' |
+    ./sphere db places query
+./sphere db places audit
+```
+
+Keep the input file unchanged until the add finishes. The last two arguments
+are optional. They limit the number of input records and input bytes in each
+batch. The example gives the defaults. Both counts include rejected records.
+A single record larger than the byte limit is rejected without parsing it.
+The limits bound batches, not total process memory. The writer maps the
+source file and builds one batch at a time.
+
+The token `import1` names this add for the life of the directory. **On any
+add failure, retry with the same token, input and limits.** A failure can
+occur after publication. A retry returns the original JSON receipt and
+replays any rejection lines on standard error. The directory checks the
+input length, checksum and limits against the receipt. A new token requests
+another copy, even when the bytes are identical.
+
+Query and delete requests on standard input are limited to 16 MiB.
+A directory query returns `matches` in source order, the exact `total`, and
+statistics for each segment. The limit applies to the entire result. Each
+match gives its one-based input `ordinal`, a `segment` key, a zero-based local
+`row` and the feature's `id` if present. Ordinals continue across adds and
+count rejections. They do not change when rows are deleted or segments are
+merged. A feature identifier need not be unique.
+
+```sh
+echo '[1]' | ./sphere db places delete
+./sphere db places dump > live.geojsonseq
+./sphere db places dump physical > physical.geojsonseq
+./sphere db places merge
+./sphere db places gc
+./sphere db places gc apply
+```
+
+Delete accepts a JSON array of ordinals or addresses such as
+`{"segment":2,"row":0}`. A retired segment or an out-of-range address fails
+the whole request. An ordinal already deleted, rejected or removed by a merge
+has no effect. The count is the number newly deleted. Query, verify and dump
+skip deleted rows. A physical dump includes them until merge removes them.
+Audit checks all physical rows and reports both physical and live counts.
+
+Merge takes all segments by default. To merge a run, supply the consecutive
+segment keys in inventory order after `merge`. It copies surviving native
+columns and merges the sorted postings in memory. Allow room for the new
+segment and for the old files on disk. Use smaller runs to limit memory.
+The old addresses expire when their segment is replaced. Collection lists
+unreferenced files by key. Only `gc apply` removes them.
+
+### Publication and recovery
+
+Use a local POSIX filesystem. The lock files must be writable even for
+queries. Cooperating writers take turns. An open reader pins the inventory
+until it has mapped every segment and mask. Collection waits for this step.
+Existing mappings survive removal of the files.
+
+`CURRENT` names one complete generation. Do not edit the files, infer a
+generation from their names or replace the lock files. Open checks lengths,
+headers, identities and masks. Audit also checks the contents of segments
+and rejection logs. Checksums detect accidental damage. They do not protect
+against deliberate changes.
+
+A writer syncs new files and the directory before replacing `CURRENT`, then
+syncs the directory again. If that last sync fails, the publication is
+uncertain. Inspect the visible inventory and retry an add as described above.
+A stopped initializer can leave a sibling named `places.init.NUMBER`. If
+`places` does not exist, retry init. Do not remove a staging directory while
+an initializer might still be using it. The recovery tests stop processes.
+They do not simulate a power failure.
 
 ## Geometry
 
@@ -84,8 +166,8 @@ The defaults are `e7` and `anchor`. The writer holds the sections in memory.
 The reader maps an immutable file and checks its header, section bounds and
 column endpoints on open. It checks individual slices on access. Audit checks
 section checksums, geometry, index order and expected cell and property
-assignments. Audit
-a new segment before relying on it. Do not modify a mapped file in place.
+assignments. Audit a new segment before relying on it. Do not modify a
+mapped file in place.
 
 Use `verify` in place of `query` to check the spatial candidate set, property
 postings and combined result against a full scan for every request. This
