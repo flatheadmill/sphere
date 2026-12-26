@@ -1,0 +1,106 @@
+namespace sphere
+
+// Retain decimal digits rather than passing integers through binary64.
+// Remove insignificant zeros and write the power of ten separately.
+priv struct Decimal {
+    negative: bool
+    digits: std.bytes.Bytes
+    scale10: i64
+}
+
+priv fn decimal(raw: [u8]) -> Decimal fails { Rejection } {
+    let digits = std.bytes.Bytes.new()
+    let negative = raw[0] == '-'
+    let i: u64 = if negative { 1 } else { 0 }
+    let fraction = false
+    let scale10: i64 = 0
+    while i < raw.len && raw[i] != 'e' && raw[i] != 'E' {
+        if raw[i] == '.' {
+            fraction = true
+        } else {
+            if raw[i] != '0' || digits.len() > 0 { digits.push_byte(raw[i]) }
+            if fraction { scale10 -= 1 }
+        }
+        i += 1
+    }
+    if digits.len() == 0 {
+        return Decimal { negative: false, digits: move digits, scale10: 0 }
+    }
+    if i < raw.len {
+        i += 1
+        let minus = raw[i] == '-'
+        if minus || raw[i] == '+' { i += 1 }
+        let exp: i64 = 0
+        while i < raw.len {
+            exp = exp * 10 + (raw[i] - '0').to_i64()
+            if exp > 1000000000 { fail reject("number_exponent") }
+            i += 1
+        }
+        scale10 += if minus { -exp } else { exp }
+    }
+    while digits.view_of()[digits.len() - 1] == '0' {
+        digits.truncate(digits.len() - 1)
+        scale10 += 1
+    }
+    Decimal { negative, digits: move digits, scale10 }
+}
+
+// Preserve the equality keys of directories without numeric fields.
+priv fn decimal_term(mut out: std.bytes.Bytes, value: Decimal) {
+    if value.digits.len() == 0 {
+        out.push_byte('0')
+        return
+    }
+    if value.negative { out.push_byte('-') }
+    out.push_bytes(value.digits)
+    out.push_byte('e')
+    out.push_i64(value.scale10)
+}
+
+// Equal adjusted exponents put the decimal point in the same place.
+// A shorter sequence then sorts first because the remaining digits
+// of the longer sequence include a nonzero digit. End below ASCII 0
+// and complement the entire magnitude for negative numbers.
+priv fn ordered_decimal(mut key: std.bytes.Bytes, value: Decimal) {
+    if value.digits.len() == 0 {
+        key.push_byte(1)
+        return
+    }
+    key.push_byte(if value.negative { 0 } else { 2 })
+    let start = key.len()
+    let adjusted = value.scale10 + value.digits.len().to_i64()
+    key.push_u64_be(adjusted.cast_unsigned() ^ (1u64 << 63))
+    key.push_bytes(value.digits)
+    key.push_byte(0)
+    if value.negative {
+        for i in start..key.len() { key.set(i, 255 - key.view_of()[i]) }
+    }
+}
+
+test "ordered decimals retain long prefixes, sign and scale" {
+    let prior = std.bytes.Bytes.new()
+    for raw in ["-1e1000000000", "-9007199254740993", "-9007199254740992",
+        "-10", "-1.005", "-1", "-0.01", "-1e-1000000000", "0", "1e-1000000000",
+        "0.01", "1", "1.005", "10", "9007199254740992", "9007199254740993",
+        "1e400", "1e1000000000", "10e1000000000"] {
+        let key = std.bytes.Bytes.new()
+        ordered_decimal(mut key, decimal(raw)?)
+        assert std.bytes.cmp(prior, key) == .Less
+        prior = move key
+    }
+}
+
+test "alternate spellings have the same equality and range keys" {
+    for pair in [["3308", "3.308000e3"], ["0", "-0.000e9999999999"], ["-0.1", "-100e-3"]] {
+        let a = decimal(pair[0])?
+        let b = decimal(pair[1])?
+        let x = std.bytes.Bytes.new()
+        let y = std.bytes.Bytes.new()
+        decimal_term(mut x, a)
+        decimal_term(mut y, b)
+        assert std.bytes.cmp(x, y) == .Equal
+        ordered_decimal(mut x, a)
+        ordered_decimal(mut y, b)
+        assert std.bytes.cmp(x, y) == .Equal
+    }
+}
