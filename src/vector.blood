@@ -175,3 +175,10 @@ priv fn chart(f: u8, p: V) -> V {
         _ => V { x: p.y, y: p.x, z: -p.z }
     }
 }
+
+test "projection revision one reproduces a stored vertex" {
+    let v = position(-102.552263, 43.028378)?
+    assert v.p.x.to_bits() == 13818264013938833439
+    assert v.p.y.to_bits() == 13827974282283592474
+    assert v.p.z.to_bits() == 4604321376606483732
+}

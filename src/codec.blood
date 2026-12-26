@@ -1,0 +1,185 @@
+namespace sphere
+
+priv const PLAIN: u8 = 0
+priv const E7: u8 = 1
+priv const XYZ: u8 = 2
+
+priv fn compact(x: f64) -> i32 {
+    (x * 10000000.0).round().to_i32()
+}
+
+priv fn expand(x: i32) -> f64 {
+    x.to_f64() / 10000000.0
+}
+
+priv fn codec(g: Geometry, mode: u8) -> u8 {
+    if mode != E7 { return mode }
+    for v in g.vertices {
+        if expand(compact(v.lon)) != v.lon || expand(compact(v.lat)) != v.lat {
+            return PLAIN
+        }
+    }
+    E7
+}
+
+priv fn encode_geometry(mut out: std.bytes.Bytes, g: Geometry, mode: u8) {
+    let tag = codec(g, mode)
+    out.push_byte(g.kind)
+    out.push_byte(tag)
+    out.push_u32_le(g.vertices.len().to_u32())
+    out.push_u32_le(g.rings.len().to_u32())
+    for r in g.rings {
+        let flag: u32 = if r.shell { 0x80000000 } else { 0 }
+        out.push_u32_le(r.end.to_u32() | flag)
+    }
+    for v in g.vertices {
+        if tag == E7 {
+            out.push_u32_le(compact(v.lon).to_u32())
+            out.push_u32_le(compact(v.lat).to_u32())
+        } else {
+            out.push_u64_le(v.lon.to_bits())
+            out.push_u64_le(v.lat.to_bits())
+            if tag == XYZ {
+                out.push_u64_le(v.p.x.to_bits())
+                out.push_u64_le(v.p.y.to_bits())
+                out.push_u64_le(v.p.z.to_bits())
+            }
+        }
+    }
+}
+
+priv fn real(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, at))
+}
+
+priv fn decode_geometry(mut g: Geometry, data: [u8], audit: bool) fails { Rejection } {
+    if data.len < 10 { fail reject("short_geometry") }
+    g.vertices.clear()
+    g.rings.clear()
+    g.kind = data[0]
+    let tag = data[1]
+    let count = std.bytes.load_u32_le(data, 2).to_u64()
+    let nr = std.bytes.load_u32_le(data, 6).to_u64()
+    let stride: u64 = if tag == E7 { 8 } else if tag == XYZ { 40 } else { 16 }
+    if tag > XYZ || data.len != 10 + 4 * nr + stride * count {
+        fail reject("geometry_size")
+    }
+    if !((g.kind == POINT && count == 1 && nr == 0) ||
+        (g.kind == LINE && count >= 2 && nr == 0) ||
+        (g.kind == AREA && nr > 0)) {
+        fail reject("geometry_shape")
+    }
+    let start: u64 = 0
+    for i in 0..nr {
+        let word = std.bytes.load_u32_le(data, 10 + 4 * i)
+        let end = (word & 0x7fffffff).to_u64()
+        let shell = word >= 0x80000000
+        if end < start + 3 || end > count || (i == 0 && !shell) {
+            fail reject("ring_offsets")
+        }
+        g.rings.push(Ring { start, end, shell })
+        start = end
+    }
+    if nr > 0 && start != count { fail reject("ring_offsets") }
+    for i in 0..count {
+        let at = 10 + 4 * nr + i * stride
+        if tag == E7 {
+            let x = expand(std.bytes.load_i32_le(data, at))
+            let y = expand(std.bytes.load_i32_le(data, at + 4))
+            g.vertices.push(position(x, y)?)
+        } else {
+            let lon = real(data, at)
+            let lat = real(data, at + 8)
+            if tag == XYZ {
+                let p = V { x: real(data, at + 16), y: real(data, at + 24), z: real(data, at + 32) }
+                if !lon.is_finite() || !lat.is_finite() || lon.abs() > 180.0 || lat.abs() > 90.0 ||
+                    !dot(p, p).is_finite() || (dot(p, p) - 1.0).abs() > 1e-14 {
+                    fail reject("bad_projection")
+                }
+                if audit && !equal(p, position(lon, lat)?.p) { fail reject("bad_projection") }
+                g.vertices.push(Position { lon, lat, p })
+            } else {
+                g.vertices.push(position(lon, lat)?)
+            }
+        }
+    }
+}
+
+priv fn envelope(mut out: std.bytes.Bytes, n: std.json.DocNode) {
+    out.push_byte('{')
+    let it = n.fields()
+    while it.next(n) is .Some(field) {
+        if !field.key_eq("geometry") {
+            std.json.push_str_bytes(mut out, field.key())
+            out.push_byte(':')
+            out.push_bytes(field.value.raw_bytes())
+            out.push_byte(',')
+        }
+    }
+    out.truncate(out.len() - 1)
+    out.push_byte('}')
+}
+
+priv fn number(mut out: std.bytes.Bytes, x: f64) {
+    let buf: [u8; 32] = [0; 32]
+    let at: u64 = 0
+    std.json.put_f64(mut buf, mut at, x)
+    out.push_bytes(buf[0..at])
+}
+
+priv fn write_pair(mut out: std.bytes.Bytes, v: Position) {
+    out.push_byte('[')
+    number(mut out, v.lon)
+    out.push_byte(',')
+    number(mut out, v.lat)
+    out.push_byte(']')
+}
+
+priv fn write_line(mut out: std.bytes.Bytes, g: Geometry, a: u64, b: u64, closed: bool) {
+    out.push_byte('[')
+    for i in a..b {
+        if i > a { out.push_byte(',') }
+        write_pair(mut out, g.vertices[i])
+    }
+    if closed {
+        out.push_byte(',')
+        write_pair(mut out, g.vertices[a])
+    }
+    out.push_byte(']')
+}
+
+priv fn reconstruct(mut out: std.bytes.Bytes, env: [u8], g: Geometry) {
+    out.push_byte(30)
+    out.push_bytes(env[0..env.len - 1])
+    out.push_str(",\"geometry\":{\"type\":")
+    if g.kind == POINT {
+        out.push_str("\"Point\",\"coordinates\":")
+        write_pair(mut out, g.vertices[0])
+    } else if g.kind == LINE {
+        out.push_str("\"LineString\",\"coordinates\":")
+        write_line(mut out, g, 0, g.vertices.len(), false)
+    } else {
+        out.push_str("\"MultiPolygon\",\"coordinates\":[[")
+        for i in 0..g.rings.len() {
+            let r = g.rings[i]
+            if i > 0 { out.push_str(if r.shell { "],[" } else { "," }) }
+            write_line(mut out, g, r.start, r.end, true)
+        }
+        out.push_str("]]")
+    }
+    out.push_str("}}\n")
+}
+
+test "a finer ordinate selects binary64 for the whole record" {
+    let g = empty_geometry()
+    g.kind = POINT
+    g.vertices.push(position(2.000000001, 1.0)?)
+    assert codec(g, E7) == PLAIN
+    for tag in [PLAIN, E7, XYZ] {
+        let buf = std.bytes.Bytes.new()
+        encode_geometry(mut buf, g, tag)
+        let read = empty_geometry()
+        decode_geometry(mut read, buf, true)?
+        assert read.vertices[0].lon == g.vertices[0].lon
+    }
+}
