@@ -7,13 +7,23 @@ priv fn key_part(mut key: std.bytes.Bytes, name: [u8]) {
     key.push_bytes(name)
 }
 
-priv fn scalar(mut key: std.bytes.Bytes, value: std.json.DocNode) fails { Rejection } {
+priv fn scalar_key(path: [u8], value: std.json.DocNode, fields: NumericFields)
+    -> std.bytes.Bytes fails { Rejection } {
+    let key = std.bytes.Bytes.with_capacity(path.len + 8)
+    if value.is_number() {
+        if field_number(fields, path) is .Some(id) {
+            number_prefix(mut key, id)
+            ordered_decimal(mut key, decimal(value.raw_bytes(), true)?)
+            return move key
+        }
+    }
+    key.push_bytes(path)
     if value.as_str_bytes() is .Some(s) {
         key.push_byte(2)
         key.push_bytes(s)
     } else if value.is_number() {
         key.push_byte(3)
-        decimal_term(mut key, decimal(value.raw_bytes())?)
+        decimal_term(mut key, decimal(value.raw_bytes(), false)?)
     } else if value.as_bool() is .Some(b) {
         key.push_byte(if b { 4 } else { 5 })
     } else if value.is_null() {
@@ -21,6 +31,7 @@ priv fn scalar(mut key: std.bytes.Bytes, value: std.json.DocNode) fails { Reject
     } else {
         fail reject("expected_scalar")
     }
+    move key
 }
 
 priv struct Dictionary {
@@ -44,34 +55,32 @@ priv fn post(mut d: Dictionary, key: [u8], row: u32) {
 
 // Stage a whole record before adding any of its postings. A failure in
 // the last property must not leave postings for the next accepted row.
-priv fn collect(mut keys: Vec<Vec<u8>>, mut path_key: std.bytes.Bytes, n: std.json.DocNode)
-    fails { Rejection } {
+priv fn collect(mut keys: Vec<Vec<u8>>, mut path_key: std.bytes.Bytes, n: std.json.DocNode,
+    fields: NumericFields) fails { Rejection } {
     let start = path_key.len()
     if n.is_object() {
         let it = n.fields()
         while it.next(n) is .Some(field) {
             key_part(mut path_key, field.key())
-            collect(mut keys, mut path_key, field.value)?
+            collect(mut keys, mut path_key, field.value, fields)?
             path_key.truncate(start)
         }
     } else if n.is_array() {
         let it = n.elems()
-        while it.next(n) is .Some(item) { collect(mut keys, mut path_key, item)? }
+        while it.next(n) is .Some(item) { collect(mut keys, mut path_key, item, fields)? }
     } else {
-        scalar(mut path_key, n)?
-        let copy: Vec<u8> = Vec.with_capacity(path_key.len())
-        copy.push_bytes(path_key)
-        keys.push(move copy)
-        path_key.truncate(start)
+        let key = scalar_key(path_key, n, fields)?
+        keys.push(key.into_vec())
     }
 }
 
-priv fn property_keys(mut keys: Vec<Vec<u8>>, root: std.json.DocNode) fails { Rejection } {
+priv fn property_keys(mut keys: Vec<Vec<u8>>, root: std.json.DocNode, fields: NumericFields)
+    fails { Rejection } {
     keys.clear()
     let .Some(props) = root.get("properties") else { fail reject("missing_properties") }
     if props.is_object() {
         let path_key = std.bytes.Bytes.new()
-        collect(mut keys, mut path_key, props)?
+        collect(mut keys, mut path_key, props, fields)?
     }
 }
 
@@ -172,7 +181,7 @@ test "numeric equality retains significant digits and distinguishes types" {
     let d = dictionary()
     let keys: Vec<Vec<u8>> = []
     let doc = std.json.Doc.parse(r#"{"properties":{"a.b":[3.308e3,3308.0,3308,"3308",true,9007199254740992,9007199254740993],"a":{"b":3308}}}"#)?
-    property_keys(mut keys, doc.root())?
+    property_keys(mut keys, doc.root(), numeric_fields(.None)?)?
     for key in keys { post(mut d, key, 7) }
     assert d.lists.len() == 6
     let t = column()

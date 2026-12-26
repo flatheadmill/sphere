@@ -8,7 +8,7 @@ priv struct Decimal {
     scale10: i64
 }
 
-priv fn decimal(raw: [u8]) -> Decimal fails { Rejection } {
+priv fn decimal(raw: [u8], ordered: bool) -> Decimal fails { Rejection } {
     let digits = std.bytes.Bytes.new()
     let negative = raw[0] == '-'
     let i: u64 = if negative { 1 } else { 0 }
@@ -23,10 +23,9 @@ priv fn decimal(raw: [u8]) -> Decimal fails { Rejection } {
         }
         i += 1
     }
-    if digits.len() == 0 {
-        return Decimal { negative: false, digits: move digits, scale10: 0 }
-    }
-    if i < raw.len {
+    // Ordinary equality has always ignored the exponent of zero.
+    // Ordered fields also check the spelling of zero and its bounds.
+    if i < raw.len && (ordered || digits.len() != 0) {
         i += 1
         let minus = raw[i] == '-'
         if minus || raw[i] == '+' { i += 1 }
@@ -37,6 +36,9 @@ priv fn decimal(raw: [u8]) -> Decimal fails { Rejection } {
             i += 1
         }
         scale10 += if minus { -exp } else { exp }
+    }
+    if digits.len() == 0 {
+        return Decimal { negative: false, digits: move digits, scale10: 0 }
     }
     while digits.view_of()[digits.len() - 1] == '0' {
         digits.truncate(digits.len() - 1)
@@ -84,16 +86,16 @@ test "ordered decimals retain long prefixes, sign and scale" {
         "0.01", "1", "1.005", "10", "9007199254740992", "9007199254740993",
         "1e400", "1e1000000000", "10e1000000000"] {
         let key = std.bytes.Bytes.new()
-        ordered_decimal(mut key, decimal(raw)?)
+        ordered_decimal(mut key, decimal(raw, true)?)
         assert std.bytes.cmp(prior, key) == .Less
         prior = move key
     }
 }
 
 test "alternate spellings have the same equality and range keys" {
-    for pair in [["3308", "3.308000e3"], ["0", "-0.000e9999999999"], ["-0.1", "-100e-3"]] {
-        let a = decimal(pair[0])?
-        let b = decimal(pair[1])?
+    for pair in [["3308", "3.308000e3"], ["0", "-0.000e999999999"], ["-0.1", "-100e-3"]] {
+        let a = decimal(pair[0], true)?
+        let b = decimal(pair[1], true)?
         let x = std.bytes.Bytes.new()
         let y = std.bytes.Bytes.new()
         decimal_term(mut x, a)

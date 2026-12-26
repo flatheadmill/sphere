@@ -199,10 +199,10 @@ priv fn merge_segments(dir: str, mut inv: Inventory, maps: [std.ReadMap], args: 
             let base = if start == 0 { 0u64 } else { inv.entries[start].base }
             let records = if end == inv.entries.len() { inv.records } else { inv.entries[end - 1].end }
             let b = merged(maps[2 * start..2 * end])?
-            let config = declaration(inv.text, inv.distance)
+            let config = declaration(inv.text, inv.distance, inv.numeric)
             let all = columns(b, config)
             let sections = all[0..section_count(config)]
-            let h = header(sections, records, ANCHOR, inv.distance is .Some(_))
+            let h = header(sections, records, ANCHOR, version(inv.text, inv.distance, inv.numeric))
             if word(h, 24) != rows || word(h, 40) > 0xffffffff ||
                 b.lexical.offsets.len() / 8 - 1 > 0xffffffff {
                 fail reject("merge_count")

@@ -65,13 +65,17 @@ priv fn columns(b: Builder, config: [u8]) -> [[u8]; 11] from { b, config } {
     ]
 }
 
-priv fn header(sections: [[u8]], records: u64, scheme: u64, has_radius: bool) -> std.bytes.Bytes {
+priv fn header(sections: [[u8]], records: u64, scheme: u64, version: u8) -> std.bytes.Bytes {
     let size = header_len(sections.len)
     let len = size
     for s in sections { len += s.len + padding(s.len) }
     let out = std.bytes.Bytes.with_capacity(size)
-    out.push_str(if has_radius { "SPHERE03" }
-        else if sections.len == PLAIN_SECTIONS { "SPHERE01" } else { "SPHERE02" })
+    out.push_str(match version {
+        1 => "SPHERE01"
+        2 => "SPHERE02"
+        3 => "SPHERE03"
+        _ => "SPHERE04"
+    })
     out.push_u64_le(len)
     out.push_u64_le(PROJECTION)
     out.push_u64_le(sections[0].len / 8)
@@ -90,10 +94,10 @@ priv fn section_count(config: [u8]) -> u64 {
     if config.len == 0 { PLAIN_SECTIONS } else { CONFIG_SECTIONS }
 }
 
-priv fn assemble(b: Builder, records: u64, scheme: u64, config: [u8], has_radius: bool) -> std.bytes.Bytes {
+priv fn assemble(b: Builder, records: u64, scheme: u64, config: [u8], version: u8) -> std.bytes.Bytes {
     let all = columns(b, config)
     let sections = all[0..section_count(config)]
-    let h = header(sections, records, scheme, has_radius)
+    let h = header(sections, records, scheme, version)
     let out = std.bytes.Bytes.with_capacity(word(h, 8))
     out.push_bytes(h)
     for s in sections {
@@ -120,7 +124,7 @@ priv struct Segment {
     terms: Table
     lexical: Table
     config: [u8]
-    has_radius: bool
+    version: u8
     stamp: u64
 }
 
@@ -146,10 +150,13 @@ priv fn item(t: Table, row: u64) -> [u8] from { t } fails { Rejection } {
 
 priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { Rejection } {
     if data.len < 8 { fail reject("segment_header") }
-    let has_radius = std.bytes.cmp(data[0..8], "SPHERE03") == .Equal
-    let n = if std.bytes.cmp(data[0..8], "SPHERE01") == .Equal { PLAIN_SECTIONS }
-        else if has_radius || std.bytes.cmp(data[0..8], "SPHERE02") == .Equal { CONFIG_SECTIONS }
+    let magic = data[0..8]
+    let version: u8 = if std.bytes.cmp(magic, "SPHERE01") == .Equal { 1 }
+        else if std.bytes.cmp(magic, "SPHERE02") == .Equal { 2 }
+        else if std.bytes.cmp(magic, "SPHERE03") == .Equal { 3 }
+        else if std.bytes.cmp(magic, "SPHERE04") == .Equal { 4 }
         else { fail reject("segment_header") }
+    let n = if version == 1 { PLAIN_SECTIONS } else { CONFIG_SECTIONS }
     let size = header_len(n)
     if data.len < size || word(data, 8) != data.len ||
         word(data, 16) != PROJECTION || word(data, 56) != POLICY ||
@@ -190,13 +197,13 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
         geometry: table(rows, sections[1], sections[3])?,
         envelopes: table(rows, sections[2], sections[4])?,
         cells: sections[5],
-        terms: exact, lexical, has_radius, config: sections[8], stamp: word(data, size - 8)
+        terms: exact, lexical, version, config: sections[8], stamp: word(data, size - 8)
     }
 }
 
 test "open checks the directory before exposing records" {
     let b = builder()
-    let buf = assemble(b, 0, 0, "", false)
+    let buf = assemble(b, 0, 0, "", 1)
     assert open_segment(buf, false)?.rows == 0
     for i in [0u64, 8, 16, 64, 96, 128] {
         buf.set(i, 255)
@@ -204,7 +211,7 @@ test "open checks the directory before exposing records" {
             let _ = open_segment(buf, false)?
             false
         } catch { Rejection { .. } => true }
-        buf = assemble(b, 0, 0, "", false)
+        buf = assemble(b, 0, 0, "", 1)
     }
 }
 
@@ -224,11 +231,13 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
     let expected: u64 = 0
     let actual = if dump { 0u64 } else { audit_terms(seg.terms, seg.rows)? }
     let config: Option<TextConfig> = .None
+    let fields = numeric_fields(.None)?
     let lexical: u64 = 0
     let postings: u64 = 0
     if !dump && seg.config.len > 0 {
         let c = read_declaration(seg.config)?
-        if seg.has_radius != (c.distance is .Some(_)) { fail reject("segment_config") }
+        if seg.version != version(c.text, c.distance, c.numeric) { fail reject("segment_config") }
+        fields = numeric_fields(c.numeric)?
         config = move c.text
         if config is .Some(_) { require_analyzer()? }
         lexical = audit_terms(seg.lexical, seg.rows)?
@@ -254,7 +263,7 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
             }
         } else {
             topology(g)?
-            property_keys(mut keys, doc.root())?
+            property_keys(mut keys, doc.root(), fields)?
             terms += audit_keys(seg.terms, mut keys, row)?
             if config is .Some(c) {
                 text_keys(mut keys, doc.root(), c)?
@@ -281,7 +290,7 @@ test "access checks interior offsets even without a full audit" {
 }
 
 test "a truncated mapping is not a segment" {
-    let buf = assemble(builder(), 0, 0, "", false)
+    let buf = assemble(builder(), 0, 0, "", 1)
     assert try {
         let _ = open_segment(buf.view_of()[0..buf.len() - 1], false)?
         false

@@ -20,7 +20,7 @@ priv fn join_side(inv: Inventory, maps: [std.ReadMap], n: std.json.DocNode)
     let key = std.bytes.Bytes.new()
     let fields: u64 = 0
     if n.get("path") is .Some(path) {
-        condition(mut key, n, path)?
+        condition(mut key, n, path, numeric_fields(inv.numeric)?)?
         fields += 2
     }
     if n.get("text") is .Some(text) {

@@ -11,8 +11,9 @@ priv struct Batch {
 // both limits. An oversized record is consumed without parsing it.
 priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
     mode: u8, scheme: u64, index: bool, stream: bool, config: Option<TextConfig>,
-    distance: Option<DistanceModel>) -> Batch
+    distance: Option<DistanceModel>, numeric: Option<NumericConfig>) -> Batch
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
+    let fields = numeric_fields(numeric)?
     let b = builder()
     let terms = dictionary()
     let lexical = dictionary()
@@ -34,7 +35,7 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
             if end - at > budget { fail reject("oversized_record") }
             admit(mut doc, mut g, input[at..end])?
             if g.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
-            property_keys(mut keys, doc.root())?
+            property_keys(mut keys, doc.root(), fields)?
             if config is .Some(c) { text_keys(mut analyzed, doc.root(), c)? }
             if index {
                 let id = (row - base - counts[0] - 1).to_u32()
@@ -60,7 +61,8 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
         write_terms(mut b.terms, terms)
         write_cells(mut b.cells, mut cells)
         write_terms(mut b.lexical, lexical)
-        data = assemble(b, row, scheme, declaration(config, distance), distance is .Some(_))
+        data = assemble(b, row, scheme, declaration(config, distance, numeric),
+            version(config, distance, numeric))
     }
     Batch { next: at, counts, errors: move errors, data: move data }
 }
@@ -108,7 +110,7 @@ priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
     while at < data.len {
         let base = inv.records
         let b = build_batch(data, at, base, r.batch, r.budget, E7, ANCHOR, true, false,
-            inv.text, inv.distance)?
+            inv.text, inv.distance, inv.numeric)?
         source.update(data[at..b.next])
         at = b.next
         let accepted = b.counts[1] + b.counts[2] + b.counts[3]

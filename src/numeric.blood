@@ -1,0 +1,46 @@
+namespace sphere
+
+// Ordinary property keys start with a path component (1). Keep the
+// ordered keys together in the same table so equality and ranges can
+// use a single posting list for each number.
+priv const NUMBER: u8 = 7
+
+priv struct NumericFields {
+    ids: Map<Vec<u8>, u32>
+}
+
+priv fn numeric_fields(config: Option<NumericConfig>) -> NumericFields fails { Rejection } {
+    let ids: Map<Vec<u8>, u32> = Map.new()
+    if config is .Some(c) {
+        if c.paths.len() == 0 || c.paths.len() > 0xffffffff { fail reject("numeric_paths") }
+        for i in 0..c.paths.len() {
+            let key = std.bytes.Bytes.new()
+            for name in c.paths[i] { key_part(mut key, name) }
+            if key.len() == 0 || ids.index_of_slice_opt(key) is .Some(_) {
+                fail reject("numeric_path")
+            }
+            ids.insert(key.into_vec(), i.to_u32())
+        }
+    }
+    NumericFields { ids: move ids }
+}
+
+priv fn field_number(fields: NumericFields, path: [u8]) -> Option<u32> {
+    if fields.ids.index_of_slice_opt(path) is .Some(i) {
+        return .Some(fields.ids.values_view()[i])
+    }
+    .None
+}
+
+priv fn number_prefix(mut key: std.bytes.Bytes, field: u32) {
+    key.push_byte(NUMBER)
+    key.push_u32_be(field)
+}
+
+// A standalone segment has no inventory to supply the field numbers.
+priv fn segment_fields(seg: Segment) -> NumericFields fails { Rejection } {
+    if seg.version != 4 { return numeric_fields(.None)? }
+    let c = read_declaration(seg.config)?
+    if c.numeric is .None { fail reject("segment_config") }
+    numeric_fields(c.numeric)?
+}

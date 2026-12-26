@@ -232,6 +232,7 @@ priv fn check_membership(plan: TextPlan, seg: Segment, mask: [u8], key: [u8],
     let doc = std.json.Doc.new()
     let g = empty_geometry()
     let keys: Vec<Vec<u8>> = []
+    let fields = segment_fields(seg)?
     let stats: TextStats = std.Default.default()
     for row in 0..seg.rows {
         if masked(mask, row) {
@@ -241,7 +242,7 @@ priv fn check_membership(plan: TextPlan, seg: Segment, mask: [u8], key: [u8],
         read_envelope(mut doc, item(seg.envelopes, row)?)?
         let hit = stored_match(plan, doc.root(), mut stats)?
         if hit && key.len != 0 {
-            property_keys(mut keys, doc.root())?
+            property_keys(mut keys, doc.root(), fields)?
             hit = false
             for k in keys {
                 if std.bytes.cmp(k, key) == .Equal { hit = true }
