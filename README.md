@@ -3,6 +3,7 @@
 Sphere indexes GeoJSON Text Sequences in immutable geographic segments.
 Its coordinates describe a unit sphere. A search intersects a closed spherical
 cap with the indexed features and can require equality at a property path.
+A join finds intersecting features selected from the same directory.
 
 ## Build
 
@@ -16,6 +17,7 @@ blood lint
 blood build --release -o sphere
 python3 tests/segment.py ./sphere
 python3 tests/lifecycle.py ./sphere
+python3 tests/join.py ./sphere
 python3 tests/recovery.py blood
 ```
 
@@ -81,7 +83,7 @@ replays any rejection lines on standard error. The directory checks the
 input length, checksum and limits against the receipt. A new token requests
 another copy, even when the bytes are identical.
 
-Query and delete requests on standard input are limited to 16 MiB.
+Query, join and delete requests on standard input are limited to 16 MiB.
 A directory query returns `matches` in source order, the exact `total`, and
 statistics for each segment. The limit applies to the entire result. Each
 match gives its one-based input `ordinal`, a `segment` key, a zero-based local
@@ -111,6 +113,64 @@ columns and merges the sorted postings in memory. Allow room for the new
 segment and for the old files on disk. Use smaller runs to limit memory.
 The old addresses expire when their segment is replaced. Collection lists
 unreferenced files by key. Only `gc apply` removes them.
+
+### Spatial joins
+
+Find pairs of schools and school buildings that intersect. Touching at
+a single point counts. Both sides read the same generation of the directory.
+
+```sh
+./sphere db places join <<'EOF'
+{
+  "relation": "intersects",
+  "left":  {"path": ["amenity"], "eq": "school"},
+  "right": {"path": ["building"], "eq": "school"},
+  "drive": "right",
+  "result": "pairs",
+  "limit": 10
+}
+EOF
+```
+
+Supply an object or an array of objects. Each request needs `relation` and
+`left`. Each condition uses the same `path` and scalar `eq` as a query.
+A row never matches itself. Distinct rows may have the same `id`.
+
+* With both conditions, each pair has a `left` and a `right` match in the
+  requested roles. If both rows satisfy both conditions, both orders count.
+* Omit `right` to join a set to itself. Each pair appears once, with the
+  lower ordinal first. For example, this lists roads that meet another road
+  of the same class:
+
+```sh
+echo '{"relation":"intersects","left":{"path":["highway"],"eq":"residential"},"result":"left"}' |
+    ./sphere db places join
+```
+
+The default `result` is `pairs`, sorted by left ordinal then right ordinal.
+Choose `left` or `right` for distinct rows on that side, in ordinal order.
+When `right` is omitted, either choice returns every row with a partner,
+including rows that only appear second in a pair. The default `limit` is
+100. Set it to zero for the exact `total` without the list.
+
+The driving side searches the cell index on the other side once per driving
+feature. Set `drive` to `left` (the default) or `right` to compare costs.
+This does not change the roles or order of the results.
+
+Each response includes `stats`. The initial scan of probe postings is
+counted in `scanned_postings`. For sparse selections the search can use a
+smaller list of `copied_postings`. The traversal skips unoccupied ranges
+(`pruned_postings`) before testing their distance. The postings it visits
+are `candidates`, then `live_candidates` after deletions, then `eligible`
+after property filtering. These counts include repeated visits.
+
+Compare `probe_decodes` with `distinct_probes` to see how often a feature
+had to be decoded again. A saved box can reject a pair without a decode
+(`bounds_hits`). The `comparisons` count covers exact intersection tests.
+The `matches` counter in `stats` counts successful tests, not distinct rows.
+Row searches may stop testing a row once it has a partner. Use `total` for
+the size of the requested result. The time `ns` includes selection, search
+and result collection but not opening the directory, final sorting or output.
 
 ### Publication and recovery
 
