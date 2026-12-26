@@ -230,4 +230,17 @@ with tempfile.TemporaryDirectory() as work:
     check(text("\U00010428", edits="exact"), [3])
     check(text("same"), [4])
     check(text("same", path=["name"]), [5])
+
+    # A merge must check the source term data before publishing.
+    inv = db("inspect")
+    file = inv["entries"][0]["file"]
+    path = directory / f"sphere.{inv['directory']}.{file['key']}"
+    data = bytearray(path.read_bytes())
+    lengths = struct.unpack_from("<11Q", data, 64)
+    start = 248 + sum((n + 7) // 8 * 8 for n in lengths[:10])
+    data[start + 12] ^= 1
+    path.write_bytes(data)
+    db("merge", error="section_checksum")
+    assert db("inspect") == inv
+
     print("lexical membership, bounds, joins and native rebuild checks passed")

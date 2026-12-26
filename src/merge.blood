@@ -203,7 +203,10 @@ priv fn merge_segments(dir: str, mut inv: Inventory, maps: [std.ReadMap], args: 
             let all = columns(b, config)
             let sections = all[0..section_count(config)]
             let h = header(sections, records, ANCHOR)
-            if word(h, 24) != rows || word(h, 40) > 0xffffffff { fail reject("merge_count") }
+            if word(h, 24) != rows || word(h, 40) > 0xffffffff ||
+                b.lexical.offsets.len() / 8 - 1 > 0xffffffff {
+                fail reject("merge_count")
+            }
             let key = reserve_name(dir, mut inv)?
             write_parts(filename(dir, inv.directory, key), h, sections)?
             let file = Artifact { key, bytes: word(h, 8), stamp: word(h, h.len() - 8) }
