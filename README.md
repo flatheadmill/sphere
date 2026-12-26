@@ -135,6 +135,7 @@ the whole request. An ordinal already deleted, rejected or removed by a merge
 has no effect. The count is the number newly deleted. Query, verify and dump
 skip deleted rows. A physical dump includes them until merge removes them.
 Audit checks all physical rows and reports both physical and live counts.
+The optional `physical` argument does not change these checks or counts.
 
 Merge takes all segments by default. To merge a run, supply the consecutive
 segment keys in inventory order after `merge`. It copies surviving native
@@ -638,6 +639,18 @@ generation from their names or replace the lock files. Open checks lengths,
 headers, identities and masks. Audit also checks the contents of segments
 and rejection logs. Checksums detect accidental damage. They do not protect
 against deliberate changes.
+
+Directory audit maps all the files named by the inventory before releasing
+the reader lock. It checks file lengths at this step but waits to read the
+contents. It checks and unmaps each rejection log in receipt order, then
+each segment and its deletion mask in inventory order. If several files
+are damaged, a wrong length can therefore be reported before a bad checksum
+in an earlier file.
+
+Audit still needs virtual address space for all the files. Unmapping a
+file removes its pages from the process, not necessarily from the file
+cache. Collection can remove a file while the audit runs, but its disk
+space may remain in use until the audit reaches it and releases the mapping.
 
 The writer replaces `ADD` after each batch. It names the staged segments
 and the stable part of the rejection log. Only at the end of the input

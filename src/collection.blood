@@ -115,6 +115,64 @@ priv fn collection_queries(inv: Inventory, maps: [std.ReadMap], cmd: str)
     }
 }
 
+priv fn physical_rows(args: Vec<str>) -> bool fails { Rejection } {
+    if args.len() == 3 { return false }
+    if args.len() == 4 && args[3] == "physical" { return true }
+    fail reject("usage")
+}
+
+// Map only the named files, in the order audit_collection reads them.
+// Checking all the headers here would keep those pages until each
+// file's turn.
+priv fn audit_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>)
+    needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError } {
+    Events.phase("opening")?
+    for r in inv.receipts {
+        if r.rejected > 0 { maps.push(map_artifact(dir, inv.directory, r.log)?) }
+    }
+    for e in inv.entries {
+        maps.push(map_artifact(dir, inv.directory, e.file)?)
+        if e.deleted > 0 { maps.push(map_artifact(dir, inv.directory, e.mask)?) }
+    }
+}
+
+priv fn next_map(mut maps: Vec<std.ReadMap>, mut at: u64) -> std.ReadMap from {} {
+    let i = at
+    at += 1
+    std.mem.replace(mut maps[i], std.ReadMap.empty())
+}
+
+priv fn audit_collection(inv: Inventory, mut maps: Vec<std.ReadMap>)
+    needs { std.sys.Stdio } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let at: u64 = 0
+    for r in inv.receipts {
+        if r.rejected == 0 { continue }
+        let log = next_map(mut maps, mut at)
+        defer std.ReadMap.close(move log)?
+        validate_log(r.log, log.view_of(), true)?
+    }
+    let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
+    let rows: u64 = 0
+    for e in inv.entries {
+        let file = next_map(mut maps, mut at)
+        defer std.ReadMap.close(move file)?
+        let seg = open_entry(inv, e, file.view_of(), config, true)?
+        if e.deleted > 0 {
+            let mask = next_map(mut maps, mut at)
+            defer std.ReadMap.close(move mask)?
+            validate_mask(e, mask.view_of())?
+        }
+        audit_cells(seg)?
+        // Deleted rows must pass the same checks as live rows.
+        walk(seg, false, "")?
+        rows += seg.rows
+    }
+    let live = inv.live
+    let generation = inv.generation
+    let n = inv.entries.len()
+    std.sys.Stdio.write_out("{\"generation\":$generation,\"segments\":$n,\"physical\":$rows,\"live\":$live}\n")?
+}
+
 priv fn read_collection(inv: Inventory, maps: [std.ReadMap], args: Vec<str>)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
     let cmd = args[2].clone()
@@ -122,23 +180,13 @@ priv fn read_collection(inv: Inventory, maps: [std.ReadMap], args: Vec<str>)
         describe(inv)?
     } else if (cmd == "query" || cmd == "verify" || cmd == "join") && args.len() == 3 {
         collection_queries(inv, maps, cmd)?
-    } else if cmd == "audit" || cmd == "dump" {
-        let physical = args.len() == 4 && args[3] == "physical"
-        if args.len() != 3 && !physical { fail reject("usage") }
-        let rows: u64 = 0
+    } else if cmd == "dump" {
+        let physical = physical_rows(args)?
         for i in 0..inv.entries.len() {
             let seg = member(maps, i)?
-            if cmd == "audit" { audit_cells(seg)? }
             let mask = mask_for(maps, i)
             let skip: [u8] = if physical { mask[0..0] } else { mask }
-            walk(seg, cmd == "dump", skip)?
-            rows += seg.rows
-        }
-        if cmd == "audit" {
-            let live = inv.live
-            let generation = inv.generation
-            let n = inv.entries.len()
-            std.sys.Stdio.write_out("{\"generation\":$generation,\"segments\":$n,\"physical\":$rows,\"live\":$live}\n")?
+            walk(seg, true, skip)?
         }
     } else {
         fail reject("usage")

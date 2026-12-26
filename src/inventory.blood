@@ -255,20 +255,20 @@ priv fn open_entry(inv: Inventory, e: Entry, data: [u8], config: str, audit: boo
     seg
 }
 
-priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, audit: bool)
+priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>)
     needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
     Events.phase("opening")?
     for r in inv.receipts {
         if r.rejected == 0 { continue }
         let log = map_artifact(dir, inv.directory, r.log)?
         defer std.ReadMap.close(move log)?
-        validate_log(r.log, log.view_of(), audit)?
+        validate_log(r.log, log.view_of(), false)?
     }
     let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
     for e in inv.entries {
         maps.push(map_artifact(dir, inv.directory, e.file)?)
         let bytes = maps.view_of()[maps.len() - 1].view_of()
-        let _ = open_entry(inv, e, bytes, config, audit)?
+        let _ = open_entry(inv, e, bytes, config, false)?
         if e.deleted != 0 {
             maps.push(map_artifact(dir, inv.directory, e.mask)?)
             validate_mask(e, maps.view_of()[maps.len() - 1].view_of())?
@@ -285,7 +285,8 @@ priv fn snapshot(dir: str, mut maps: Vec<std.ReadMap>, audit: bool) -> Inventory
     let pin = std.sys.Fs.lock_path("$dir/readers", .Shared)?
     defer std.sys.Fs.Lock.release(move pin)
     let inv = current(dir)?
-    inventory_maps(dir, inv, mut maps, audit)?
+    if audit { audit_maps(dir, inv, mut maps)? }
+    else { inventory_maps(dir, inv, mut maps)? }
     inv
 }
 
@@ -333,7 +334,7 @@ priv fn mutate(dir: str, args: Vec<str>)
     let inv = current(dir)?
     let maps: Vec<std.ReadMap> = Vec.new()
     defer close_maps(move maps)
-    inventory_maps(dir, inv, mut maps, false)?
+    inventory_maps(dir, inv, mut maps)?
     let pending = active_add(dir, inv)?
     if args[2] == "add" {
         // The old segments need not stay mapped while building new ones.
@@ -369,9 +370,12 @@ priv fn database(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
         mutate(dir, args)?
         return
     }
+    let audit = args[2] == "audit"
+    if audit { let _ = physical_rows(args)? }
     let maps: Vec<std.ReadMap> = Vec.new()
     defer close_maps(move maps)
-    let inv = snapshot(dir, mut maps, args[2] == "audit")?
+    let inv = snapshot(dir, mut maps, audit)?
     Events.phase("mapped")?
-    read_collection(inv, maps.view_of(), args)?
+    if audit { audit_collection(inv, mut maps)? }
+    else { read_collection(inv, maps.view_of(), args)? }
 }
