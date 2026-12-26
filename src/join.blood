@@ -73,6 +73,7 @@ priv struct JoinSegment {
 priv struct JoinStats {
     driver_rows: u64
     probe_rows: u64
+    scanned_postings: u64
     copied_postings: u64
     ranges: u64
     pruned_postings: u64
@@ -262,7 +263,6 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
 }
 
 priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { Rejection } {
-    if result.stats.probe_rows == 0 || result.stats.driver_rows == 0 { return }
     let a = shape()
     let cache = probe_cache()
     let ranges: CellRanges = std.Default.default()
@@ -334,7 +334,6 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
 // then test any cell range with one word and no per-row offset table.
 priv fn eligible_postings(seg: Segment, probes: Bits, count: u64, mut sparse: std.bytes.Bytes)
     -> Vec<PostingWord> fails { Rejection } {
-    if count == 0 { return [] }
     let n = (seg.rows + 63) / 64
     // Keep the smaller representation. Copying a few postings can
     // avoid repeated binary searches over a large mapped column.
@@ -379,16 +378,27 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
         result.stats.probe_rows += probe_count
         if !plan.pairs { result.rows.push(bits(seg.rows)) }
         result.seen.push(bits(seg.rows))
-        let sparse = std.bytes.Bytes.new()
-        let postings = eligible_postings(seg, right, probe_count, mut sparse)?
-        let cache_base = result.stats.copied_postings
-        result.stats.copied_postings += sparse.len() / 12
         parts.push(JoinSegment {
             seg: move seg, mask, drivers: move left, probes: move right, probe_count,
-            postings: move postings, sparse: move sparse, cache_base
+            postings: [], sparse: std.bytes.Bytes.new(), cache_base: 0
         })
     }
-    drive(parts.view_of(), plan, mut result)?
+    // A missing side or a solitary self join cannot form a pair.
+    let drivers_needed: u64 = if plan.self_join { 2 } else { 1 }
+    if result.stats.driver_rows >= drivers_needed && result.stats.probe_rows > 0 {
+        for i in 0..parts.len() {
+            let count = parts[i].probe_count
+            if count == 0 { continue }
+            let sparse = std.bytes.Bytes.new()
+            let words = eligible_postings(parts[i].seg, parts[i].probes, count, mut sparse)?
+            parts[i].cache_base = result.stats.copied_postings
+            result.stats.scanned_postings += parts[i].seg.rows
+            result.stats.copied_postings += sparse.len() / 12
+            parts[i].sparse = move sparse
+            parts[i].postings = move words
+        }
+        drive(parts.view_of(), plan, mut result)?
+    }
     result.stats.ns = std.perf.now_ns() - started
     write_join(inv, parts.view_of(), plan, move result)?
 }

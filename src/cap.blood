@@ -60,6 +60,12 @@ priv fn hits_edge(q: Cap, a: V, b: V) -> bool {
     determinant(a, b, q.center).abs() <= threshold
 }
 
+// Admission requires z >= 0.25. Leave room for rounding when ruling
+// out a point before testing the rings in their common chart.
+priv fn outside_chart(p: V) -> bool {
+    p.z < 0.24
+}
+
 priv fn matches(q: Cap, g: Geometry) -> bool {
     for v in g.vertices {
         if covers(q, v.p) { return true }
@@ -80,7 +86,7 @@ priv fn matches(q: Cap, g: Geometry) -> bool {
     }
     let f = face(g.vertices[0].p)
     let center = chart(f, q.center)
-    if center.z < 0.24 { return false }
+    if outside_chart(center) { return false }
     let points: Vec<V> = Vec.with_capacity(g.vertices.len())
     for v in g.vertices { points.push(chart(f, v.p)) }
     in_area(points, g.rings, center)

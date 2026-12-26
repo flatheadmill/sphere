@@ -61,7 +61,8 @@ priv fn arcs_meet(f: u8, a: V, b: V, g: u8, c: V, d: V) -> bool {
 priv fn contains_point(s: Shape, p: V) -> bool {
     if s.geometry.kind == POINT { return same_point(s.geometry.vertices[0].p, p) }
     if s.geometry.kind == AREA {
-        return in_area(s.points, s.geometry.rings, chart(s.axis, p))
+        let q = chart(s.axis, p)
+        return !outside_chart(q) && in_area(s.points, s.geometry.rings, q)
     }
     for i in 1..s.geometry.vertices.len() {
         let a = s.geometry.vertices[i - 1].p
