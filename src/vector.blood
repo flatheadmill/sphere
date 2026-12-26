@@ -1,0 +1,173 @@
+namespace sphere
+
+priv const RAD: f64 = 0.017453292519943295
+
+@derive(Copy)
+priv struct V {
+    x: f64
+    y: f64
+    z: f64
+}
+
+priv fn dot(a: V, b: V) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn cross(a: V, b: V) -> V {
+    V { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+priv fn sub(a: V, b: V) -> V {
+    V { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn add(a: V, b: V) -> V {
+    V { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+priv fn scale(a: V, k: f64) -> V {
+    V { x: a.x * k, y: a.y * k, z: a.z * k }
+}
+
+priv fn unit(a: V) -> V {
+    scale(a, 1.0 / dot(a, a).sqrt())
+}
+
+priv fn equal(a: V, b: V) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+@derive(Copy)
+priv struct Position {
+    lon: f64
+    lat: f64
+    p: V
+}
+
+// Put all names of a pole or a point on the date line at the same point.
+priv fn degrees(d: f64) -> (f64, f64) {
+    if d == 0.0 { return (0.0, 1.0) }
+    if d == 90.0 { return (1.0, 0.0) }
+    if d == -90.0 { return (-1.0, 0.0) }
+    if d.abs() == 180.0 { return (0.0, -1.0) }
+    std.f64.sin_cos(d * RAD)
+}
+
+priv fn position(lon: f64, lat: f64) -> Position fails { Rejection } {
+    if !lon.is_finite() || !lat.is_finite() || lon.abs() > 180.0 || lat.abs() > 90.0 {
+        fail reject("coordinate_range")
+    }
+    let (sx, cx) = degrees(lon)
+    let (sy, cy) = degrees(lat)
+    let p = unit(V { x: cx * cy, y: sx * cy, z: sy })
+    // The expansion multiplies up to three components. Bound their
+    // exponents so that even the last residual fits in binary64.
+    for x in [p.x, p.y, p.z] {
+        if x != 0.0 && x.abs() < 1e-75 { fail reject("coordinate_precision") }
+    }
+    Position { lon, lat, p }
+}
+
+test "geographic aliases have one projection" {
+    let a = position(180.0, 45.0)?
+    let b = position(-180.0, 45.0)?
+    assert equal(a.p, b.p)
+    assert equal(position(-5.0, 90.0)?.p, position(135.0, 90.0)?.p)
+}
+
+// Keep the residual of each addition below its rounded sum. The last
+// nonzero component of the expansion determines its sign.
+priv fn accumulate(mut parts: Vec<f64>, x: f64) {
+    let q = x
+    let n: u64 = 0
+    for i in 0..parts.len() {
+        let a = parts[i]
+        let s = q + a
+        let v = s - q
+        let tail = (q - (s - v)) + (a - v)
+        if tail != 0.0 {
+            parts[n] = tail
+            n += 1
+        }
+        q = s
+    }
+    parts.truncate(n)
+    if q != 0.0 { parts.push(q) }
+}
+
+priv fn product(mut parts: Vec<f64>, a: f64, b: f64, c: f64) {
+    let ab = a * b
+    let residual = std.f64.fma(a, b, -ab)
+    let low = residual * c
+    let high = ab * c
+    accumulate(mut parts, std.f64.fma(residual, c, -low))
+    accumulate(mut parts, low)
+    accumulate(mut parts, std.f64.fma(ab, c, -high))
+    accumulate(mut parts, high)
+}
+
+priv fn last_part(parts: Vec<f64>) -> f64 {
+    if parts.len() == 0 { 0.0 } else { parts[parts.len() - 1] }
+}
+
+priv fn determinant(a: V, b: V, c: V) -> f64 {
+    let parts: Vec<f64> = Vec.with_capacity(24)
+    product(mut parts, a.x, b.y, c.z)
+    product(mut parts, a.y, b.z, c.x)
+    product(mut parts, a.z, b.x, c.y)
+    product(mut parts, -a.x, b.z, c.y)
+    product(mut parts, -a.y, b.x, c.z)
+    product(mut parts, -a.z, b.y, c.x)
+    last_part(parts)
+}
+
+// A translation keeps the error proportional to the two chord lengths.
+// Use the original vectors if rounding could change the sign.
+priv fn side(a: V, b: V, c: V) -> f64 {
+    let u = sub(b, a)
+    let v = sub(c, a)
+    let d = dot(a, cross(u, v))
+    if d * d > 1e-28 * dot(u, u) * dot(v, v) { return d }
+    determinant(a, b, c)
+}
+
+// Compare a / b with c / d for positive denominators.
+priv fn compare_ratio(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let x = a * d
+    let y = c * b
+    if x != y { return x - y }
+    std.f64.fma(a, d, -x) - std.f64.fma(c, b, -y)
+}
+
+test "a determinant retains the bits lost to cancellation" {
+    let e = 2.220446049250313e-16
+    let a = V { x: 1.0, y: 1.0, z: 1.0 }
+    let b = V { x: 1.0, y: 1.0 + e, z: 1.0 }
+    let c = V { x: 1.0, y: 1.0, z: 1.0 + e }
+    assert determinant(a, b, c) > 0.0
+    assert determinant(b, a, c) < 0.0
+    assert determinant(b, a, a) == 0.0
+    assert compare_ratio(1.0 + e, 1.0, 1.0, 1.0 - e) < 0.0
+}
+
+// Rotate the selected cube face to the upper hemisphere, preserving
+// orientation. The chart coordinates are then x / z and y / z.
+priv fn face(p: V) -> u8 {
+    let x = p.x.abs()
+    let y = p.y.abs()
+    let z = p.z.abs()
+    if x > y && x > z { return if p.x > 0.0 { 0 } else { 3 } }
+    if y > z { return if p.y > 0.0 { 1 } else { 4 } }
+    if p.z > 0.0 { 2 } else { 5 }
+}
+
+priv fn chart(f: u8, p: V) -> V {
+    match f {
+        0 => V { x: p.y, y: p.z, z: p.x }
+        1 => V { x: -p.x, y: p.z, z: p.y }
+        2 => V { x: -p.x, y: -p.y, z: p.z }
+        3 => V { x: -p.z, y: -p.y, z: -p.x }
+        4 => V { x: -p.z, y: p.x, z: -p.y }
+        _ => V { x: p.y, y: p.x, z: -p.z }
+    }
+}
