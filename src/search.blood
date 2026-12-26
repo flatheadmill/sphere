@@ -56,14 +56,21 @@ priv fn child(c: Cell, pos: u64) -> Cell {
     }
 }
 
-priv fn rows_in(data: [u8], start: u64, end: u64, mut found: Bits) fails { Rejection } {
-    for i in start..end {
-        mark(mut found, std.bytes.load_u32_le(data, i * 12 + 8).to_u64())?
-    }
+@derive(Copy)
+priv struct CellRange {
+    start: u64
+    end: u64
 }
 
-priv fn visit(seg: Segment, q: Cap, c: Cell, start: u64, end: u64, mut found: Bits)
-    fails { Rejection } {
+@derive(Copy)
+priv struct Probe {
+    center: V
+    chord: f64
+}
+
+// Each nonempty range is emitted once. The split excludes the parent
+// postings from all four child ranges.
+priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges: Vec<CellRange>) {
     if start == end { return }
     // The quadratic face projection has slope at most 8/3. Normalizing
     // cannot increase distance on a face. Half the diagonal in ST times
@@ -76,26 +83,26 @@ priv fn visit(seg: Segment, q: Cap, c: Cell, start: u64, end: u64, mut found: Bi
     // If the whole cell lies in the cap there is nothing to prune
     // below it. Copy candidates only. Every survivor is still refined.
     let inner = q.chord - 2.0 * c.width - PAD
-    if c.step == 1 || end - start <= 4 || q.radians == PI ||
+    if c.step == 1 || end - start <= 4 || q.chord >= 2.0 ||
         (inner > 0.0 && d2 <= inner * inner) {
-        rows_in(seg.cells, start, end, mut found)?
+        ranges.push(CellRange { start, end })
         return
     }
     // The cell itself falls between the second and third children.
     let left = lower(seg.cells, start, end, c.id)
     let right = lower(seg.cells, left, end, c.id + 1)
-    rows_in(seg.cells, left, right, mut found)?
+    if left < right { ranges.push(CellRange { start: left, end: right }) }
     let first = lower(seg.cells, start, left, c.id - (c.step >> 1))
     let last = lower(seg.cells, right, end, c.id + (c.step >> 1))
-    visit(seg, q, child(c, 0), start, first, mut found)?
-    visit(seg, q, child(c, 1), first, left, mut found)?
-    visit(seg, q, child(c, 2), right, last, mut found)?
-    visit(seg, q, child(c, 3), last, end, mut found)?
+    visit(seg, q, child(c, 0), start, first, mut ranges)
+    visit(seg, q, child(c, 1), first, left, mut ranges)
+    visit(seg, q, child(c, 2), right, last, mut ranges)
+    visit(seg, q, child(c, 3), last, end, mut ranges)
 }
 
-priv fn candidates(seg: Segment, q: Cap) -> Bits fails { Rejection } {
+priv fn cell_ranges(seg: Segment, q: Probe, mut ranges: Vec<CellRange>) fails { Rejection } {
     if seg.scheme == 0 { fail reject("no_spatial_index") }
-    let found = bits(seg.rows)
+    ranges.clear()
     let start: u64 = 0
     for f in 0..6 {
         let end = lower(seg.cells, start, seg.cells.len / 12, (f + 1) << 61)
@@ -107,8 +114,19 @@ priv fn candidates(seg: Segment, q: Cap) -> Bits fails { Rejection } {
             t: 0.5
             width: 1.0
         }
-        visit(seg, q, root, start, end, mut found)?
+        visit(seg, q, root, start, end, mut ranges)
         start = end
+    }
+}
+
+priv fn candidates(seg: Segment, q: Cap) -> Bits fails { Rejection } {
+    let ranges: Vec<CellRange> = []
+    cell_ranges(seg, Probe { center: q.center, chord: q.chord }, mut ranges)?
+    let found = bits(seg.rows)
+    for r in ranges {
+        for i in r.start..r.end {
+            mark(mut found, std.bytes.load_u32_le(seg.cells, i * 12 + 8).to_u64())?
+        }
     }
     found
 }
@@ -167,6 +185,18 @@ priv struct Found {
     rows: Vec<u64>
 }
 
+priv fn condition(mut key: std.bytes.Bytes, request: std.json.DocNode, path_keys: std.json.DocNode)
+    fails { Rejection } {
+    if !path_keys.is_array() || path_keys.len() == 0 { fail reject("path") }
+    let it = path_keys.elems()
+    while it.next(path_keys) is .Some(part) {
+        let .Some(name) = part.as_str_bytes() else { fail reject("path") }
+        key_part(mut key, name)
+    }
+    let .Some(value) = request.get("eq") else { fail reject("eq") }
+    scalar(mut key, value)?
+}
+
 priv fn parse_query(request: std.json.DocNode) -> Request fails { Rejection } {
     unique_keys(request)?
     let .Some(center) = request.get("center") else { fail reject("center") }
@@ -176,14 +206,7 @@ priv fn parse_query(request: std.json.DocNode) -> Request fails { Rejection } {
     let key = std.bytes.Bytes.new()
     let fields: u64 = 2
     if request.get("path") is .Some(path_keys) {
-        if !path_keys.is_array() || path_keys.len() == 0 { fail reject("path") }
-        let it = path_keys.elems()
-        while it.next(path_keys) is .Some(part) {
-            let .Some(name) = part.as_str_bytes() else { fail reject("path") }
-            key_part(mut key, name)
-        }
-        let .Some(value) = request.get("eq") else { fail reject("eq") }
-        scalar(mut key, value)?
+        condition(mut key, request, path_keys)?
         fields += 2
     }
     let limit: u64 = 100
