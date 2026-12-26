@@ -1,0 +1,295 @@
+namespace sphere
+
+@derive(Copy)
+priv struct Plan {
+    self_join: bool
+    drive_right: bool
+    pairs: bool
+    return_driver: bool
+    limit: u64
+}
+
+priv fn join_key(n: std.json.DocNode) -> std.bytes.Bytes fails { Rejection } {
+    let .Some(path) = n.get("path") else { fail reject("path") }
+    if n.len() != 2 { fail reject("condition") }
+    let key = std.bytes.Bytes.new()
+    condition(mut key, n, path)?
+    move key
+}
+
+priv fn plan_join(n: std.json.DocNode) -> (Plan, std.bytes.Bytes, std.bytes.Bytes) fails { Rejection } {
+    unique_keys(n)?
+    let .Some(relation) = n.get("relation") else { fail reject("relation") }
+    if relation.as_str() != .Some("intersects") { fail reject("relation") }
+    let .Some(lhs) = n.get("left") else { fail reject("left") }
+    let left = join_key(lhs)?
+    let right = std.bytes.Bytes.new()
+    let fields: u64 = 2
+    let self_join = true
+    if n.get("right") is .Some(rhs) {
+        right = join_key(rhs)?
+        fields += 1
+        self_join = false
+    } else {
+        right.push_bytes(left)
+    }
+    let drive_right = false
+    if n.get("drive") is .Some(side) {
+        if side.as_str() == .Some("right") { drive_right = true }
+        else if side.as_str() != .Some("left") { fail reject("drive") }
+        fields += 1
+    }
+    let pairs = true
+    let return_right = false
+    if n.get("result") is .Some(form) {
+        if form.as_str() == .Some("left") { pairs = false }
+        else if form.as_str() == .Some("right") { pairs = false; return_right = true }
+        else if form.as_str() != .Some("pairs") { fail reject("result") }
+        fields += 1
+    }
+    let limit: u64 = 100
+    if n.get("limit") is .Some(value) {
+        let .Some(k) = value.as_u64() else { fail reject("limit") }
+        limit = k
+        fields += 1
+    }
+    if n.len() != fields { fail reject("join_member") }
+    let plan = Plan { self_join, drive_right, pairs, return_driver: drive_right == return_right, limit }
+    if drive_right { (plan, move right, move left) } else { (plan, move left, move right) }
+}
+
+priv struct JoinSegment {
+    seg: Segment
+    mask: [u8]
+    drivers: Bits
+    probes: Bits
+    probe_count: u64
+}
+
+@derive(Default, std.Json)
+priv struct JoinStats {
+    driver_rows: u64
+    probe_rows: u64
+    ranges: u64
+    candidates: u64
+    live_candidates: u64
+    eligible: u64
+    driver_decodes: u64
+    probe_decodes: u64
+    distinct_probes: u64
+    vertices: u64
+    cap_rejects: u64
+    comparisons: u64
+    edge_pairs: u64
+    matches: u64
+    ns: u64
+}
+
+// Entries and their rows are in source order. Comparing addresses
+// therefore gives the same order as comparing input ordinals.
+@derive(Copy, Eq, Ord)
+priv struct Pair {
+    left: Address
+    right: Address
+}
+
+priv struct JoinResult {
+    stats: JoinStats
+    total: u64
+    best: std.BinaryHeap<Pair>
+    rows: Vec<Bits>
+    seen: Vec<Bits>
+}
+
+priv fn apply_mask(mut set_bits: Bits, mask: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..set_bits.words.len() {
+        if mask.len != 0 {
+            set_bits.words[i] = set_bits.words[i] & (word(mask, i * 8) ^ std.u64.MAX)
+        }
+        count += set_bits.words[i].popcount()
+    }
+    count
+}
+
+priv fn remember(mut result: JoinResult, a: Address) fails { Rejection } {
+    if !has(result.rows[a.index], a.row) {
+        mark(mut result.rows[a.index], a.row)?
+        result.total += 1
+    }
+}
+
+priv fn record_hit(mut result: JoinResult, plan: Plan, driver: Address, probe: Address)
+    fails { Rejection } {
+    result.stats.matches += 1
+    if plan.pairs {
+        result.total += 1
+        if plan.limit == 0 { return }
+        let pair = if plan.drive_right { Pair { left: probe, right: driver } }
+            else { Pair { left: driver, right: probe } }
+        if result.best.len() < plan.limit { result.best.push(pair) }
+        else if result.best.peek_cloned() is .Some(last) {
+            if pair.cmp(last) == .Less { let _ = result.best.replace_top(pair) }
+        }
+    } else {
+        if plan.self_join || plan.return_driver { remember(mut result, driver)? }
+        if plan.self_join || !plan.return_driver { remember(mut result, probe)? }
+    }
+}
+
+priv fn settled(result: JoinResult, plan: Plan, driver: Address, probe: Address) -> bool {
+    if plan.pairs { return false }
+    // A marked endpoint may still be the only partner of an unmarked
+    // one. For a self join neither may be discarded on its own.
+    let a = has(result.rows[driver.index], driver.row)
+    let b = has(result.rows[probe.index], probe.row)
+    if plan.self_join { a && b } else if plan.return_driver { a } else { b }
+}
+
+priv fn decode_shape(mut s: Shape, seg: Segment, row: u64) fails { Rejection } {
+    decode_geometry(mut s.geometry, item(seg.geometry, row)?, false)?
+    prepare(mut s)
+}
+
+priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape) -> bool {
+    let delta = sub(a.geometry.vertices[0].p, b.geometry.vertices[0].p)
+    let bound = a.extent + b.extent + PAD
+    if dot(delta, delta) > bound * bound {
+        stats.cap_rejects += 1
+        return false
+    }
+    stats.comparisons += 1
+    intersects(a, b, mut stats.edge_pairs)
+}
+
+priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
+    mut b: Shape, mut ranges: Vec<CellRange>, mut result: JoinResult) fails { Rejection } {
+    let cap = Probe { center: a.geometry.vertices[0].p, chord: a.extent }
+    for j in 0..parts.len {
+        if parts[j].probe_count == 0 { continue }
+        if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
+        cell_ranges(parts[j].seg, cap, mut ranges)?
+        result.stats.ranges += ranges.len()
+        // Anchor postings occur once per row and the ranges are disjoint.
+        for r in ranges {
+            for at in r.start..r.end {
+                let row = std.bytes.load_u32_le(parts[j].seg.cells, at * 12 + 8).to_u64()
+                if row >= parts[j].seg.rows { fail reject("posting_row") }
+                result.stats.candidates += 1
+                if masked(parts[j].mask, row) { continue }
+                result.stats.live_candidates += 1
+                if !has(parts[j].probes, row) { continue }
+                result.stats.eligible += 1
+                if j == driver.index {
+                    if row == driver.row { continue }
+                    if plan.self_join && (row < driver.row) != plan.drive_right { continue }
+                }
+                let probe = Address { index: j, row }
+                if settled(result, plan, driver, probe) { continue }
+                if !has(result.seen[j], row) {
+                    mark(mut result.seen[j], row)?
+                    result.stats.distinct_probes += 1
+                }
+                decode_shape(mut b, parts[j].seg, row)?
+                result.stats.probe_decodes += 1
+                result.stats.vertices += b.geometry.vertices.len()
+                if compare_shapes(mut result.stats, a, b) {
+                    record_hit(mut result, plan, driver, probe)?
+                    if !plan.pairs && !plan.self_join && plan.return_driver { return }
+                }
+            }
+        }
+    }
+}
+
+priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { Rejection } {
+    if result.stats.probe_rows == 0 { return }
+    let a = shape()
+    let b = shape()
+    let ranges: Vec<CellRange> = []
+    for i in 0..parts.len {
+        for k in 0..parts[i].drivers.words.len() {
+            let pending = parts[i].drivers.words[k]
+            while pending != 0 {
+                let row = k * 64 + pending.trailing_zeros()
+                pending = pending & (pending - 1)
+                let driver = Address { index: i, row }
+                decode_shape(mut a, parts[i].seg, row)?
+                result.stats.driver_decodes += 1
+                result.stats.vertices += a.geometry.vertices.len()
+                probe_segments(parts, plan, driver, a, mut b, mut ranges, mut result)?
+            }
+        }
+    }
+}
+
+priv fn write_address(mut out: std.bytes.Bytes, mut doc: std.json.Doc, inv: Inventory,
+    parts: [JoinSegment], a: Address) fails { Rejection } {
+    write_match(mut out, mut doc, parts[a.index].seg, inv.entries[a.index].file.key, a.row)?
+}
+
+priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result: JoinResult)
+    needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
+    let out = std.bytes.Bytes.new()
+    let doc = std.json.Doc.new()
+    let generation = inv.generation
+    let total = result.total
+    let stats = std.json.encode(result.stats)
+    out.push_str("{\"generation\":$generation,\"total\":$total,\"stats\":$stats,\"matches\":[")
+    let count: u64 = 0
+    if plan.pairs {
+        let ordered = result.best.into_sorted_vec()
+        for pair in ordered {
+            if count > 0 { out.push_byte(',') }
+            out.push_str("{\"left\":")
+            write_address(mut out, mut doc, inv, parts, pair.left)?
+            out.push_str(",\"right\":")
+            write_address(mut out, mut doc, inv, parts, pair.right)?
+            out.push_byte('}')
+            count += 1
+        }
+    } else {
+        for i in 0..parts.len {
+            if count == plan.limit { break }
+            for k in 0..result.rows[i].words.len() {
+                if count == plan.limit { break }
+                let pending = result.rows[i].words[k]
+                while pending != 0 && count < plan.limit {
+                    let row = k * 64 + pending.trailing_zeros()
+                    pending = pending & (pending - 1)
+                    if count > 0 { out.push_byte(',') }
+                    write_address(mut out, mut doc, inv, parts, Address { index: i, row })?
+                    count += 1
+                }
+            }
+        }
+    }
+    out.push_str("]}\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode)
+    needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
+    let (plan, drivers, probes) = plan_join(request)?
+    let started = std.perf.now_ns()
+    let parts: Vec<JoinSegment> = []
+    let result = JoinResult {
+        stats: std.Default.default(), total: 0, best: std.BinaryHeap.new(), rows: [], seen: []
+    }
+    for i in 0..inv.entries.len() {
+        let seg = member(maps, i)?
+        if seg.scheme != ANCHOR || seg.cells.len / 12 != seg.rows { fail reject("join_postings") }
+        let mask = mask_for(maps, i)
+        let left = filter_rows(seg, drivers)?
+        let right = filter_rows(seg, probes)?
+        result.stats.driver_rows += apply_mask(mut left, mask)
+        let probe_count = apply_mask(mut right, mask)
+        result.stats.probe_rows += probe_count
+        if !plan.pairs { result.rows.push(bits(seg.rows)) }
+        result.seen.push(bits(seg.rows))
+        parts.push(JoinSegment { seg: move seg, mask, drivers: move left, probes: move right, probe_count })
+    }
+    drive(parts.view_of(), plan, mut result)?
+    result.stats.ns = std.perf.now_ns() - started
+    write_join(inv, parts.view_of(), plan, move result)?
+}

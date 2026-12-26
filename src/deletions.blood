@@ -15,7 +15,7 @@ priv fn validate_mask(e: Entry, data: [u8]) fails { Rejection } {
     }
 }
 
-@derive(Copy)
+@derive(Copy, Eq, Ord)
 priv struct Address {
     index: u64
     row: u64

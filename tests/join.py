@@ -1,0 +1,174 @@
+"""Run with python3 tests/join.py PATH_TO_SPHERE."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+exe = Path(sys.argv[1]).resolve()
+
+
+def call(*args, request=None, ok=True):
+    p = subprocess.run([exe, *map(str, args)], input=json.dumps(request).encode(),
+                       capture_output=True, timeout=30)
+    assert p.returncode == (0 if ok else 2), (args, p.stdout[:200], p.stderr[:200])
+    return [json.loads(line) for line in p.stdout.splitlines()]
+
+
+def point(x, y):
+    return dict(type="Point", coordinates=[x, y])
+
+
+def line(*coords):
+    return dict(type="LineString", coordinates=coords)
+
+
+def square(x, y, size):
+    return [[x, y], [x + size, y], [x + size, y + size], [x, y + size], [x, y]]
+
+
+def area(*members):
+    return dict(type="MultiPolygon", coordinates=members)
+
+
+def condition(value, name="group"):
+    return dict(path=[name], eq=value)
+
+
+def join(left, right=None, **options):
+    q = dict(left=left, relation="intersects", **options)
+    if right is not None:
+        q["right"] = right
+    return q
+
+
+def feature(g, props):
+    return dict(type="Feature", properties=props, geometry=g)
+
+
+box = area([square(0, 0, 10)])
+island = area([square(4, 4, 2)], [square(0, 0, 10), square(2, 2, 6)[::-1]])
+equator = line([-1, 0], [1, 0])
+cases = [
+    (point(0, 0), point(0, 0), True),
+    (point(0, 0), point(1e-10, 0), False),
+    (point(-180, 15), point(180, 15), True),
+    (point(-10, 90), point(110, 90), True),
+    (point(45, 0), line([44, 0], [46, 0]), True),
+    (point(0, 0), equator, True),
+    (point(1, 0), equator, True),
+    (point(0, 1e-14), equator, False),
+    (point(180, 0), equator, False),
+    (point(50, 0), line([0, 0], [-59, 0], [59, 0]), True),
+    (point(5, 5), island, True),
+    (point(3, 3), island, False),
+    (point(2, 2), island, True),
+    (point(3, 0), box, True),
+    (point(3, -1e-13), box, False),
+    (point(-175, -5), box, False),
+    (equator, line([0, -1], [0, 1]), True),
+    (equator, line([180, -1], [180, 1]), False),
+    (equator, line([2, 0], [0, 0]), True),
+    (equator, line([1, 0], [2, 0]), True),
+    (equator, line([1.00000001, 0], [2, 0]), False),
+    (line([44, 0], [46, 0]), line([45, 1], [45, -1]), True),
+    (line([179, 0], [-179, 0]), line([180, -1], [180, 1]), True),
+    (line([0, 89], [180, 89]), line([90, 89], [-90, 89]), True),
+    (line([-1, 5], [11, 5]), box, True),
+    (line([3, 3], [4, 4], [3, 3]), box, True),
+    (line([3, 3], [3, 7]), island, False),
+    (line([3, 3], [5, 5]), island, True),
+    (line([-1, 0], [11, 0]), box, True),
+    (area([square(10, 0, 2)]), box, True),
+    (area([square(10, 10, 1)]), box, True),
+    (area([square(1, 1, 2)]), box, True),
+    (area([square(9, 9, 2)]), box, True),
+    (area([square(11, 0, 1)]), box, False),
+    (area([square(3, 3, 0.5)]), island, False),
+    (area([square(4.5, 4.5, 0.5)]), island, True),
+    (area([square(11, 0, 1)], [square(4.5, 4.5, 0.5)]), island, True),
+]
+
+
+def load(rows, batch):
+    path = Path(tmp) / "input"
+    path.write_bytes(b"".join(b"\x1e" + json.dumps(x).encode() + b"\n" for x in rows))
+    call("init", directory)
+    receipt, = call("db", directory, "add", path, "one", batch)
+    assert receipt["rejected"] == 0, receipt
+
+
+def queries(requests):
+    a = call("db", directory, "join", request=requests)
+    assert len(a) == len(requests)
+    return a
+
+
+def roles(l, r, pairs):
+    requests, answers = [], []
+    incident = {x for pair in pairs for x in pair}
+    left = sorted(incident if r is None else {x for x, _ in pairs})
+    right = sorted(incident if r is None else {x for _, x in pairs})
+    for drive in ["left", "right"]:
+        for form, expected in [("pairs", pairs), ("left", left), ("right", right)]:
+            for limit in [0, 1, 3, 100]:
+                requests.append(join(l, r, drive=drive, result=form, limit=limit))
+                answers.append((expected, limit, form))
+    for got, (expected, limit, form) in zip(queries(requests), answers):
+        if form == "pairs":
+            result = [(m["left"]["ordinal"], m["right"]["ordinal"]) for m in got["matches"]]
+            assert got["stats"]["matches"] == len(expected)
+        else:
+            result = [m["ordinal"] for m in got["matches"]]
+        assert got["total"] == len(expected) and result == expected[:limit], (got, expected)
+        s = got["stats"]
+        assert s["candidates"] >= s["live_candidates"] >= s["eligible"] >= s["comparisons"]
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    directory = Path(tmp) / "geometry"
+    features, requests, expected = [], [], []
+    for i, (a, b, hit) in enumerate(cases):
+        features.extend([feature(a, dict(group=2*i)), feature(b, dict(group=2*i+1))])
+        for reverse in (0, 1):
+            for drive in ["left", "right"]:
+                requests.append(join(condition(2*i+reverse), condition(2*i+1-reverse), drive=drive))
+                expected.append((i, hit))
+    load(features, 5)
+    for step in ["split", "merged"]:
+        if step == "merged":
+            call("db", directory, "merge")
+        for got, (i, hit) in zip(queries(requests), expected):
+            assert got["total"] == int(hit), (step, i, cases[i], got)
+
+    directory = Path(tmp) / "roles"
+    features = [feature(point(0, 0), dict(group=tags)) for tags in
+                [["a", "a", "b"], ["a", "b"], "b", "a", "a"]]
+    features += [feature(point(1, 0), dict(group="a"))]
+    for f in features[:3]:
+        f["id"] = 42
+    load(features, 2)
+    a, b = condition("a"), condition("b")
+    for step in ["split", "masked", "compacted"]:
+        if step == "masked":
+            call("db", directory, "delete", request=[2, 5])
+        if step == "compacted":
+            call("db", directory, "merge")
+        x = [1, 2, 4, 5] if step == "split" else [1, 4]
+        y = [1, 2, 3] if step == "split" else [1, 3]
+        roles(a, b, [(i, j) for i in x for j in y if i != j])
+        roles(a, None, [(i, j) for i in x for j in x if i < j])
+        roles(a, a, [(i, j) for i in x for j in x if i != j])
+        roles(a, condition("absent"), [])
+        response, = queries([join(a, b)])
+        pair = response["matches"][0]
+        assert pair["left"]["id"] == pair["right"]["id"] == 42
+        assert pair["left"]["row"] == 0 and pair["left"]["ordinal"] == 1
+        if step == "masked":
+            assert response["stats"]["eligible"] < response["stats"]["candidates"]
+
+    for bad in [{}, dict(left=a), join(a, drive="either"), join(a, result="both"),
+                join(a, limit=-1), join(a, unknown=1), join({}, b), join(a, dict(path=["x"])),
+                join(dict(path=[], eq=0)), join(a, condition([])), dict(join(a), relation="within")]:
+        call("db", directory, "join", request=bad, ok=False)
+    print(len(cases), "geometry cases in both orders and both directions, role and limit checks passed")

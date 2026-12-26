@@ -54,7 +54,7 @@ priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.
     std.sys.Stdio.write_out(out)?
 }
 
-priv fn collection_queries(inv: Inventory, maps: [std.ReadMap], compare: bool)
+priv fn collection_queries(inv: Inventory, maps: [std.ReadMap], cmd: str)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
     let bytes = std.sys.Stdio.read_all_bytes(16777216)?
     let doc = std.json.Doc.new()
@@ -62,9 +62,14 @@ priv fn collection_queries(inv: Inventory, maps: [std.ReadMap], compare: bool)
     let root = doc.root()
     if root.is_array() {
         let it = root.elems()
-        while it.next(root) is .Some(request) { collection_query(inv, maps, request, compare)? }
+        while it.next(root) is .Some(request) {
+            if cmd == "join" { spatial_join(inv, maps, request)? }
+            else { collection_query(inv, maps, request, cmd == "verify")? }
+        }
+    } else if cmd == "join" {
+        spatial_join(inv, maps, root)?
     } else {
-        collection_query(inv, maps, root, compare)?
+        collection_query(inv, maps, root, cmd == "verify")?
     }
 }
 
@@ -73,8 +78,8 @@ priv fn read_collection(inv: Inventory, maps: [std.ReadMap], args: Vec<str>)
     let cmd = args[2].clone()
     if cmd == "inspect" && args.len() == 3 {
         describe(inv)?
-    } else if (cmd == "query" || cmd == "verify") && args.len() == 3 {
-        collection_queries(inv, maps, cmd == "verify")?
+    } else if (cmd == "query" || cmd == "verify" || cmd == "join") && args.len() == 3 {
+        collection_queries(inv, maps, cmd)?
     } else if cmd == "audit" || cmd == "dump" {
         let physical = args.len() == 4 && args[3] == "physical"
         if args.len() != 3 && !physical { fail reject("usage") }
