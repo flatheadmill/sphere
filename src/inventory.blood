@@ -231,16 +231,18 @@ priv fn close_maps(move maps: Vec<std.ReadMap>) {
     maps.drain_with { move m => std.ReadMap.close(move m) ?? () }
 }
 
-priv fn map_file(path: str, bytes: u64) -> std.ReadMap from {}
+priv fn map_artifact(dir: str, db: u64, file: Artifact) -> std.ReadMap from {}
     needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let fd = std.sys.Fs.open(filename(dir, db, file.key), .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let info = std.sys.Fs.stat_fd(fd)?
-    if info.kind != .File || info.len != bytes { fail reject("artifact_size") }
+    if info.kind != .File || info.len != file.bytes { fail reject("artifact_size") }
     std.sys.Fs.mmap_ro_fd(fd)?
 }
 
-priv fn check_entry(inv: Inventory, e: Entry, seg: Segment, config: str) fails { Rejection } {
+priv fn open_entry(inv: Inventory, e: Entry, data: [u8], config: str, audit: bool)
+    -> Segment from { data } fails { Rejection } {
+    let seg = open_segment(data, audit)?
     if seg.version != version(inv.text, inv.distance, inv.numeric, inv.groups) ||
         !same_declaration(seg.config, config) || !group_count_agrees(seg, inv.groups) {
         fail reject("segment_config")
@@ -250,6 +252,7 @@ priv fn check_entry(inv: Inventory, e: Entry, seg: Segment, config: str) fails {
         word(seg.ordinals, 8 * (seg.rows - 1)) > e.end {
         fail reject("wrong_segment")
     }
+    seg
 }
 
 priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, audit: bool)
@@ -257,18 +260,17 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, aud
     Events.phase("opening")?
     for r in inv.receipts {
         if r.rejected == 0 { continue }
-        let log = map_file(filename(dir, inv.directory, r.log.key), r.log.bytes)?
+        let log = map_artifact(dir, inv.directory, r.log)?
         defer std.ReadMap.close(move log)?
         validate_log(r.log, log.view_of(), audit)?
     }
     let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
     for e in inv.entries {
-        maps.push(map_file(filename(dir, inv.directory, e.file.key), e.file.bytes)?)
+        maps.push(map_artifact(dir, inv.directory, e.file)?)
         let bytes = maps.view_of()[maps.len() - 1].view_of()
-        let seg = open_segment(bytes, audit)?
-        check_entry(inv, e, seg, config)?
+        let _ = open_entry(inv, e, bytes, config, audit)?
         if e.deleted != 0 {
-            maps.push(map_file(filename(dir, inv.directory, e.mask.key), e.mask.bytes)?)
+            maps.push(map_artifact(dir, inv.directory, e.mask)?)
             validate_mask(e, maps.view_of()[maps.len() - 1].view_of())?
         } else {
             maps.push(std.ReadMap.empty())

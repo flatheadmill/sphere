@@ -150,9 +150,9 @@ priv fn check_staged(dir: str, inv: Inventory, c: Checkpoint)
     needs { std.sys.Fs } fails { Rejection, std.sys.IoError, std.os.Errno } {
     let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
     for e in c.entries {
-        let map = map_file(filename(dir, inv.directory, e.file.key), e.file.bytes)?
+        let map = map_artifact(dir, inv.directory, e.file)?
         defer std.ReadMap.close(move map)?
-        check_entry(inv, e, open_segment(map.view_of(), false)?, config)?
+        let _ = open_entry(inv, e, map.view_of(), config, false)?
     }
 }
 
@@ -267,7 +267,7 @@ priv fn validate_log(log: Artifact, buf: [u8], audit: bool) fails { Rejection } 
 priv fn report_add(dir: str, db: u64, r: Receipt)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, Rejection } {
     if r.rejected > 0 {
-        let log = map_file(filename(dir, db, r.log.key), r.log.bytes)?
+        let log = map_artifact(dir, db, r.log)?
         defer std.ReadMap.close(move log)?
         let buf = log.view_of()
         validate_log(r.log, buf, true)?
