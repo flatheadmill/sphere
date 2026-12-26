@@ -65,7 +65,8 @@ priv struct CellRange {
 @derive(Copy)
 priv struct PostingWord {
     bits: u64
-    next: u64
+    next: u32
+    before: u32
 }
 
 @derive(Copy)
@@ -88,7 +89,7 @@ priv fn occupied(q: Probe, start: u64, end: u64) -> bool {
     if q.postings.len == 0 { return true }
     let w = q.postings[start / 64]
     let rest = w.bits >> (start % 64)
-    if rest == 0 { return w.next < end }
+    if rest == 0 { return w.next.to_u64() < end }
     rest.trailing_zeros() < end - start
 }
 
@@ -337,9 +338,9 @@ priv fn queries(seg: Segment, compare: bool)
 
 test "a probe skips complete words without missing the ends of a range" {
     let words = [
-        PostingWord { bits: 1u64 << 63, next: 128 },
-        PostingWord { bits: 0, next: 128 },
-        PostingWord { bits: 1, next: 131 }
+        PostingWord { bits: 1u64 << 63, next: 128, before: 0 },
+        PostingWord { bits: 0, next: 128, before: 1 },
+        PostingWord { bits: 1, next: 131, before: 2 }
     ]
     let q = Probe { center: position(0.0, 0.0)?.p, chord: 0.0, postings: words }
     for start in 0..132 {
