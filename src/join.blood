@@ -270,32 +270,48 @@ priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSeg
     compare_shapes(mut stats, a, b, distance)
 }
 
+priv fn check_anchors(seg: Segment) fails { Rejection } {
+    if seg.scheme != ANCHOR || seg.cells.len / 12 != seg.rows { fail reject("join_postings") }
+}
+
+priv fn shape_ranges(cells: [u8], postings: [PostingWord], a: Shape, distance: Threshold,
+    mut ranges: CellRanges, mut stats: JoinStats) fails { Rejection } {
+    let cap = Probe {
+        center: a.geometry.vertices[0].p, chord: (a.extent + distance.chord).min(2.0), postings
+    }
+    let start = std.perf.now_ns()
+    cell_ranges(CellIndex { cells, scheme: ANCHOR }, cap, mut ranges)?
+    stats.ranges_ns += std.perf.now_ns() - start
+    stats.ranges += ranges.spans.len()
+    stats.pruned_postings += ranges.pruned
+}
+
+priv fn eligible_row(cells: [u8], at: u64, rows: u64, mask: [u8], keep: Bits,
+    mut stats: JoinStats) -> Option<u64> fails { Rejection } {
+    let row = std.bytes.load_u32_le(cells, at * 12 + 8).to_u64()
+    if row >= rows { fail reject("posting_row") }
+    stats.candidates += 1
+    if masked(mask, row) { return .None }
+    stats.live_candidates += 1
+    if keep.size != 0 && !has(keep, row) { return .None }
+    stats.eligible += 1
+    .Some(row)
+}
+
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
     mut cache: ProbeCache, mut ranges: CellRanges, mut result: JoinResult) fails { Rejection } {
     for j in 0..parts.len {
         if parts[j].probe_count == 0 { continue }
         if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
-        let cap = Probe {
-            center: a.geometry.vertices[0].p, chord: (a.extent + plan.distance.chord).min(2.0),
-            postings: parts[j].postings.view_of()
-        }
         let cells = if parts[j].sparse.len() != 0 { parts[j].sparse.view_of() }
             else { parts[j].seg.cells }
-        let start = std.perf.now_ns()
-        cell_ranges(CellIndex { cells, scheme: ANCHOR }, cap, mut ranges)?
-        result.stats.ranges_ns += std.perf.now_ns() - start
-        result.stats.ranges += ranges.spans.len()
-        result.stats.pruned_postings += ranges.pruned
+        shape_ranges(cells, parts[j].postings.view_of(), a, plan.distance,
+            mut ranges, mut result.stats)?
         // Anchor postings occur once per row and the ranges are disjoint.
         for r in ranges.spans {
             for at in r.start..r.end {
-                let row = std.bytes.load_u32_le(cells, at * 12 + 8).to_u64()
-                if row >= parts[j].seg.rows { fail reject("posting_row") }
-                result.stats.candidates += 1
-                if masked(parts[j].mask, row) { continue }
-                result.stats.live_candidates += 1
-                if !has(parts[j].probes, row) { continue }
-                result.stats.eligible += 1
+                let .Some(row) = eligible_row(cells, at, parts[j].seg.rows, parts[j].mask,
+                    parts[j].probes, mut result.stats)? else { continue }
                 if j == driver.index && (row == driver.row ||
                     (plan.self_join && (row < driver.row) != plan.drive_right)) {
                     result.stats.ordered_skips += 1
@@ -449,7 +465,7 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
     if !plan.self_join { result.stats.right_ns = selected_right - selected_left }
     for i in 0..inv.entries.len() {
         let seg = member(maps, i)?
-        if seg.scheme != ANCHOR || seg.cells.len / 12 != seg.rows { fail reject("join_postings") }
+        check_anchors(seg)?
         let mask = mask_for(maps, i)
         let left = std.mem.replace(mut l.rows[i], bits(0))
         let right = if plan.self_join { Bits { words: left.words.clone(), size: left.size } }

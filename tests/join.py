@@ -137,19 +137,22 @@ def roles(l, r, pairs):
 
 with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp) / "geometry"
-    features, requests, expected = [], [], []
+    features, requests, expected, literals = [], [], [], []
     for i, (a, b, hit) in enumerate(cases):
         features.extend([feature(a, dict(group=2*i)), feature(b, dict(group=2*i+1))])
-        for reverse in (0, 1):
+        for left, right in [(2*i, 2*i+1), (2*i+1, 2*i)]:
+            literals.append(dict(condition(right), intersects=features[left]["geometry"]))
             for drive in ["left", "right"]:
-                requests.append(join(condition(2*i+reverse), condition(2*i+1-reverse), drive=drive))
-                expected.append((i, hit))
+                requests.append(join(condition(left), condition(right), drive=drive))
+                expected.append((i, hit, left))
     load(features, 5)
     for step in ["split", "merged"]:
         if step == "merged":
             call("db", directory, "merge")
-        for got, (i, hit) in zip(queries(requests), expected):
+        direct = call("db", directory, "verify", request=literals)
+        for got, (i, hit, left) in zip(queries(requests), expected, strict=True):
             assert got["total"] == int(hit), (step, i, cases[i], got)
+            assert direct[left]["matches"] == [m["right"] for m in got["matches"]]
 
     directory = Path(tmp) / "roles"
     features = [feature(point(0, 0), dict(group=tags)) for tags in

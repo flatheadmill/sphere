@@ -74,7 +74,7 @@ priv struct Selector {
     single_range: bool
     text: Option<TextPlan>
     scopes: Vec<Scope>
-    window: Option<Cap>
+    window: Window
     limit: u64
 }
 
@@ -85,6 +85,7 @@ priv struct SelectionStats {
     single_range: bool
     text: Option<TextStats>
     scopes: Vec<ScopeStats>
+    literal: Option<LiteralStats>
     geometry_decodes: u64
 }
 
@@ -142,13 +143,21 @@ priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, qu
         text = .Some(text_plan(inv, t)?)
         count += 1
     }
+    let window: Window = .All
+    if n.get("intersects") is .Some(geometry) {
+        if !query { fail reject("condition") }
+        if n.get("center") is .Some(_) || n.get("radians") is .Some(_) {
+            fail reject("spatial_condition")
+        }
+        window = literal_window(geometry)?
+        count += 1
+    }
     if count == 0 { fail reject("condition") }
-    let window: Option<Cap> = .None
     let limit: u64 = 100
     if query {
         if n.get("center") is .Some(_) {
             let q = query_cap(n)?
-            if q.radians < PI { window = .Some(q) }
+            if q.radians < PI { window = .Cap { cap: q } }
             count += 2
         }
         if n.get("limit") is .Some(k) {
@@ -159,7 +168,7 @@ priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, qu
     }
     if n.len() != count { fail reject(if query { "query_member" } else { "condition" }) }
     Selector { exact: move exact, ranges: move ranges, exact_list, single_range,
-        text: move text, scopes: move scopes, window, limit }
+        text: move text, scopes: move scopes, window: move window, limit }
 }
 
 // A stored token may satisfy several distinct query tokens.
@@ -269,7 +278,7 @@ priv fn expand_terms(mut work: Expansion, plan: TextPlan, seg: Segment, mask: [u
 // Cell candidates alone cannot settle the bound since they can change
 // with the layout of the segments.
 priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
-    mask: [u8], keep: Bits, window: Option<Cap>) -> Bits fails { Rejection } {
+    mask: [u8], keep: Bits, window: Window, mut probes: JoinStats) -> Bits fails { Rejection } {
     // A later segment can still exceed the expansion limit. Give
     // that error precedence, just as a single merged segment would.
     let flags = expand_terms(mut work, plan, seg, mask)?
@@ -279,7 +288,11 @@ priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
     let g = empty_geometry()
     for row in 0..seg.rows {
         if flags[row].to_u64() != plan.required || (keep.size != 0 && !has(keep, row)) { continue }
-        if window is .Some(q) {
+        if window is .Intersects { .. } {
+            mark(mut rows, row)?
+            continue
+        }
+        if window is .Cap { cap: q } {
             if spatial.size == 0 { spatial = candidates(seg, q)? }
             if !has(spatial, row) { continue }
             work.stats.geometry_decodes += 1
@@ -292,6 +305,15 @@ priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
         }
         work.stats.candidates += 1
         mark(mut rows, row)?
+    }
+    if window is .Intersects { literal, .. } {
+        let bound = plan.request.max_candidates
+        let hits = literal_rows(seg, mask, rows, literal, bound, mut probes)?
+        // Probe counts cover all segments visited so far.
+        work.stats.geometry_decodes = probes.probe_decodes
+        work.stats.candidates = probes.matches
+        work.excess_rows = probes.matches > bound
+        return move hits
     }
     move rows
 }
@@ -321,6 +343,16 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
     let doc = std.json.Doc.new()
     let g = empty_geometry()
     let keys: Vec<Vec<u8>> = []
+    let stored = shape()
+    let spatial = bits(0)
+    if plan.window is .Intersects { literal, .. } &&
+        (plan.text is .Some(_) || plan.exact.len() > 0 ||
+            plan.ranges.len() > 0 || plan.scopes.len() > 0) {
+        // A property miss could hide a missed intersection. Check the
+        // unrestricted spatial result as well as the combined answer.
+        let probes: JoinStats = std.Default.default()
+        spatial = literal_rows(seg, mask, bits(0), literal, std.u64.MAX, mut probes)?
+    }
     let stats: TextStats = std.Default.default()
     for row in 0..seg.rows {
         if masked(mask, row) {
@@ -338,7 +370,16 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
             property_keys(mut keys, doc.root(), fields)?
             hit = matches_keys(plan.exact.view_of(), plan.ranges.view_of(), keys.view_of())
         }
-        if hit && plan.window is .Some(q) {
+        if plan.window is .Intersects { literal, .. } {
+            decode_shape(mut stored, seg, row)?
+            let pairs: u64 = 0
+            let direct = intersects(literal, stored, mut pairs)
+            if spatial.size != 0 && direct != has(spatial, row) {
+                fail reject("wrong_intersection")
+            }
+            hit = direct && hit
+        }
+        if hit && plan.window is .Cap { cap: q } {
             decode_geometry(mut g, item(seg.geometry, row)?, false)?
             hit = matches(q, g)
         }
@@ -352,6 +393,7 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
     let started = std.perf.now_ns()
     let work = Expansion { seen: Map.new(), excess_rows: false, stats: std.Default.default() }
     let stats: SelectionStats = std.Default.default()
+    let probes: JoinStats = std.Default.default()
     stats.single_range = plan.single_range
     stats.exact = Vec.filled(plan.exact.len(), std.Default.default())
     stats.ranges = Vec.filled(plan.ranges.len(), std.Default.default())
@@ -383,13 +425,18 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         // Even an empty range cannot reduce the number of live words
         // expanded across the directory. Only the row count is local.
         if plan.text is .Some(t) {
-            keep = candidate_rows(mut work, t, seg, mask, keep, plan.window)?
-        } else if plan.window is .Some(q) {
+            keep = candidate_rows(mut work, t, seg, mask, keep, plan.window, mut probes)?
+        } else if plan.window is .Intersects { literal, .. } {
+            keep = literal_rows(seg, mask, keep, literal, std.u64.MAX, mut probes)?
+        } else if plan.window is .Cap { cap: q } {
             filter_cap(mut keep, seg, q, mut stats.geometry_decodes)?
         }
         rows.push(move keep)
     }
     if work.excess_rows { fail reject("text_candidates") }
+    if plan.window is .Intersects { literal, prepare_ns } {
+        stats.literal = .Some(literal_stats(literal, prepare_ns, probes))
+    }
     if plan.text is .Some(t) {
         let selected = std.perf.now_ns()
         work.stats.selection_ns = selected - started
@@ -433,7 +480,10 @@ priv fn write_selection_stats(mut out: std.bytes.Bytes, stats: SelectionStats, p
         out.push_str(",\"${prefix}exists\":")
         out.push_str(std.json.encode(stats.scopes))
     }
-    if prefix == "" && !stats.single_range && stats.text is .None {
+    if stats.literal is .Some(s) {
+        out.push_str(",\"intersects\":")
+        out.push_str(std.json.encode(s))
+    } else if prefix == "" && !stats.single_range && stats.text is .None {
         out.push_str(",\"geometry_decodes\":")
         out.push_u64(stats.geometry_decodes)
     }

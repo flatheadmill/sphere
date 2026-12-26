@@ -3,9 +3,9 @@
 Sphere indexes GeoJSON Text Sequences in immutable geographic segments.
 Its coordinates describe a unit sphere. A search intersects a closed spherical
 cap with the indexed features and can require equality at a property path.
-A directory can index words, numeric ranges and observations within a
-feature. A join finds features in the same directory that intersect or
-lie within a given distance of each other.
+A directory can also search by a supplied geometry and index words,
+numeric ranges and observations within a feature. A join finds features in
+the same directory that intersect or lie within a given distance of each other.
 
 ## Build
 
@@ -25,6 +25,7 @@ python3 tests/proximity.py ./sphere
 python3 tests/numeric.py ./sphere
 python3 tests/groups.py ./sphere
 python3 tests/conjunction.py ./sphere
+python3 tests/literal.py ./sphere
 python3 tests/recovery.py blood
 ```
 
@@ -361,14 +362,14 @@ deletions, substitutions and adjacent swaps by optimal string alignment.
 The length is that of the folded query word, not the stored word.
 
 Use `text` alone or with exact conditions, numeric ranges and groups.
-A directory query may also include a spherical cap.
+A directory query may also include a spherical cap or an intersection test.
 For each text condition, supply two positive limits:
 
 * `max_expansions` counts distinct matching dictionary words with a live
   posting on the path, across all segments and query words.
 * `max_candidates` counts live rows that pass the posting conjunction,
-  all exact conditions, numeric ranges, group tests and the cap before
-  checking strings. A join partner does not reduce this count.
+  all exact conditions, numeric ranges, group tests and the spatial test
+  before checking strings. A join partner does not reduce this count.
 
 Exceeding either limit fails the request, even if the output limit is
 zero. A bound of 50 candidates can be exceeded even when no stored string
@@ -380,9 +381,58 @@ across segments and include deleted postings. Merging can reduce that work.
 
 The response reports these counts under `text`, or `left_text` and
 `right_text` for the supplied join sides. It also reports strings tested,
-token comparisons, geometry decodes for a cap, verified rows and separate
+token comparisons, geometry decodes, verified rows and separate
 times in nanoseconds for selection and verification. The `verify` command
 checks a text query against a direct scan of stored properties and geometry.
+
+### Intersection with a supplied geometry
+
+Use `intersects` in a directory `query` or `verify` request. For example,
+find public schools that touch or lie inside a boundary:
+
+```sh
+./sphere db places query <<'EOF'
+{
+  "exact": [
+    {"path": ["amenity"], "eq": "school"},
+    {"path": ["operator:type"], "eq": "public"}
+  ],
+  "intersects": {
+    "type": "MultiPolygon",
+    "coordinates": [[[[-103.32, 44.03], [-103.19, 44.03], [-103.19, 44.08],
+                      [-103.25, 44.08], [-103.25, 44.11], [-103.32, 44.11],
+                      [-103.32, 44.03]]]]
+  }
+}
+EOF
+```
+
+Supply a Point, LineString or MultiPolygon, not a Feature. The same
+[geometry rules](#geometry) apply as on input. For a single polygon,
+close the rings and put its coordinates in a one-element array. The
+search prepares the geometry once and never stores it. A stored copy
+of the same geometry matches. Touching at a single point counts.
+
+Use the intersection test alone or with property or text conditions.
+It takes the place of the cap, so omit both `center` and `radians`.
+It is not available on either side of a join or in single segment queries.
+
+The `intersects` counts describe the search before the output limit.
+`candidates` counts anchor postings visited, `live_candidates` excludes
+deletions and `eligible` counts those that pass the other conditions,
+including word postings. A segment with no eligible rows after the
+other conditions needs no cell search. Of the `geometry_decodes`,
+`cap_rejects` and `box_rejects` count pairs ruled out by bounds.
+`comparisons` counts the remaining pairs and `edge_pairs` counts pairs
+of arcs tested.
+
+With text, `intersects.matches` equals `text.candidates`. Checking that
+the words occur in one string can still reduce the final `total`.
+The decode counts under `text` and `intersects` describe the same work.
+The single `range` count `geometry_decodes` is for caps and stays zero.
+The extra work of `verify` is not included. It compares the supplied
+geometry directly with every live geometry, even those that fail other
+conditions.
 
 ### Spatial joins
 

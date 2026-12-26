@@ -1,0 +1,73 @@
+namespace sphere
+
+priv enum Window {
+    All,
+    Cap { cap: Cap },
+    Intersects { literal: Shape, prepare_ns: u64 },
+}
+
+priv fn literal_window(n: std.json.DocNode) -> Window fails { Rejection } {
+    let start = std.perf.now_ns()
+    let literal = shape()
+    read_geometry(mut literal.geometry, n)?
+    topology(literal.geometry)?
+    if literal.geometry.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
+    prepare(mut literal)
+    .Intersects { literal: move literal, prepare_ns: std.perf.now_ns() - start }
+}
+
+@derive(std.Json)
+priv struct LiteralStats {
+    vertices: u64
+    prepare_ns: u64
+    ranges: u64
+    candidates: u64
+    live_candidates: u64
+    eligible: u64
+    geometry_decodes: u64
+    cap_rejects: u64
+    box_rejects: u64
+    comparisons: u64
+    edge_pairs: u64
+    matches: u64
+    ranges_ns: u64
+    intersection_ns: u64
+}
+
+priv fn literal_stats(literal: Shape, prepare_ns: u64, s: JoinStats) -> LiteralStats {
+    LiteralStats {
+        vertices: literal.geometry.vertices.len(), prepare_ns, ranges: s.ranges,
+        candidates: s.candidates, live_candidates: s.live_candidates, eligible: s.eligible,
+        geometry_decodes: s.probe_decodes, cap_rejects: s.cap_rejects, box_rejects: s.box_rejects,
+        comparisons: s.comparisons, edge_pairs: s.edge_pairs, matches: s.matches,
+        ranges_ns: s.ranges_ns, intersection_ns: s.intersection_ns
+    }
+}
+
+// There is only one probe. Walk the original postings and test the
+// document number instead of making a second mask in posting order.
+priv fn literal_rows(seg: Segment, mask: [u8], keep: Bits, literal: Shape,
+    bound: u64, mut stats: JoinStats) -> Bits fails { Rejection } {
+    check_anchors(seg)?
+    let found = bits(seg.rows)
+    if keep.size != 0 && count_rows(keep) == 0 { return move found }
+    let ranges: CellRanges = std.Default.default()
+    let distance: Threshold = std.Default.default()
+    shape_ranges(seg.cells, [], literal, distance, mut ranges, mut stats)?
+    let stored = shape()
+    for span in ranges.spans {
+        for at in span.start..span.end {
+            let .Some(row) = eligible_row(seg.cells, at, seg.rows, mask, keep, mut stats)?
+                else { continue }
+            stats.probe_decodes += 1
+            decode_shape(mut stored, seg, row)?
+            if compare_shapes(mut stats, literal, stored, distance) {
+                if has(found, row) { fail reject("join_postings") }
+                mark(mut found, row)?
+                stats.matches += 1
+                if stats.matches > bound { return move found }
+            }
+        }
+    }
+    move found
+}

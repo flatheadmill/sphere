@@ -1,0 +1,169 @@
+"""Run with python3 tests/literal.py PATH_TO_SPHERE."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+exe = Path(sys.argv[1]).resolve()
+config = dict(text=dict(paths=[["name"]], analyzer="unicode18-v1", policy="osa-v1"),
+              numeric=dict(paths=[["size"]]),
+              groups=[dict(path=["tags"], children=[dict(name="key", kind="string"),
+                                                    dict(name="value", kind="string")])])
+
+
+def run(*args, req=None, error=None):
+    data = req if isinstance(req, bytes) else json.dumps(req).encode()
+    p = subprocess.run([exe, *map(str, args)], input=data, capture_output=True, timeout=30)
+    if error:
+        assert p.returncode == 2 and not p.stdout, (args, req, p)
+        assert json.loads(p.stderr)["error"] == error, (args, req, p.stderr)
+        return
+    assert not p.returncode, (args, req, p.stderr)
+    return [json.loads(x) for x in p.stdout.splitlines()]
+
+
+def db(*args, **kw):
+    return run("db", directory, *args, **kw)
+
+
+def area(ring):
+    return dict(type="MultiPolygon", coordinates=[[ring]])
+
+
+def point(x, y):
+    return dict(type="Point", coordinates=[x, y])
+
+
+def line(a, b):
+    return dict(type="LineString", coordinates=[a, b])
+
+
+def ordinals(r):
+    return [x["ordinal"] for x in r["matches"]]
+
+
+ring = [[0, 0], [4, 0], [4, 2], [2, 2], [2, 4], [0, 4], [0, 0]]
+region = area(ring)
+park = dict(key="leisure", value="park")
+props = dict(name="River Park", state="SD", size=10, tags=[park])
+features = [
+    (point(1, 1), props),
+    (point(2, 2), props),
+    (point(3, 3), props),
+    (point(1, 3), dict(props, name=["River", "Park"])),
+    (point(1, 1), dict(props, state="ND")),
+    (point(1, 1), dict(props, size=0)),
+    (point(1, 1), dict(props, tags=[dict(key="leisure", value="pool"),
+                                  dict(key="name", value="park")])),
+    (point(1, 1), dict(props, name="Oak Grove")),
+    (line([-1, 1], [5, 1]), dict(kind="road")),
+    (region, dict(kind="drawing")),
+    (point(20, 20), dict(props, name="River Parks")),
+]
+text = dict(path=["name"], query="river park", analyzer="unicode18-v1", edits="osa-v1",
+            max_expansions=3, max_candidates=3)
+filtered = dict(intersects=region, exact=[dict(path=["state"], eq="SD")],
+                ranges=[dict(path=["size"], gt=5)],
+                exists=[dict(path=["tags"], all=[dict(child=k, eq=v) for k, v in park.items()])])
+
+
+def check(deleted):
+    selected = [1] if deleted else [1, 2]
+    bound = len(selected) + 1
+    q = dict(filtered, text=dict(text, max_candidates=bound))
+    requests = [dict(intersects=region), filtered, q, dict(q, limit=0),
+                dict(intersects=region, text=dict(text, max_candidates=10)),
+                dict(intersects=point(1, 1)), dict(intersects=line([0, 0], [4, 0])),
+                dict(intersects=point(100, -70))]
+    before, = db("inspect")
+    results = db("verify", req=requests)
+    again = db("query", req=requests)
+    assert db("inspect") == [before]
+    for a, b in zip(results, again, strict=True):
+        assert a["total"] == b["total"] and a["matches"] == b["matches"]
+        s = a["intersects"]
+        assert s["candidates"] >= s["live_candidates"] >= s["eligible"] == s["geometry_decodes"]
+        assert s["eligible"] == s["cap_rejects"] + s["box_rejects"] + s["comparisons"]
+        assert s["comparisons"] >= s["matches"]
+        if "text" in a:
+            assert s["matches"] == a["text"]["candidates"]
+            assert s["geometry_decodes"] == a["text"]["geometry_decodes"]
+        else:
+            assert s["matches"] == a["total"]
+    bare, exact, fuzzy, count, words, single, edge, empty = results
+    assert ordinals(bare) == selected + [4, 5, 6, 7, 8, 9, 10]
+    assert ordinals(exact) == selected + [4, 8]
+    assert ordinals(fuzzy) == selected
+    assert fuzzy["text"]["expansions"] == 3 and fuzzy["text"]["candidates"] == bound
+    assert count["total"] == len(selected) and not count["matches"]
+    assert ordinals(words) == selected + [5, 6, 7]
+    # The line between equal latitudes bows north of the point.
+    assert ordinals(single) == [1, 5, 6, 7, 8, 10], ordinals(single)
+    assert ordinals(edge) == [10] and not empty["total"]
+
+    interval = dict(path=["size"], gte=0)
+    one, many = db("verify", req=[dict(intersects=region, range=interval),
+                                   dict(intersects=region, ranges=[interval])])
+    assert ordinals(one) == ordinals(many) == selected + [4, 5, 6, 7, 8]
+    assert one["range"]["geometry_decodes"] == 0 < one["intersects"]["geometry_decodes"]
+
+    # The drawing itself is a hit for a literal. A stored join
+    # excludes the pair consisting of the drawing and itself.
+    stored = dict(relation="intersects", left=dict(path=["kind"], eq="drawing"),
+                  right=dict(path=["visible"], eq=True), result="right")
+    for drive in ["left", "right"]:
+        hits, same = db("join", req=[dict(stored, drive=drive),
+                                      dict(stored, drive=drive, right=stored["left"])])
+        assert ordinals(hits) == ordinals(bare)[:-1]
+        assert same["total"] == 0 and same["stats"]["ordered_skips"] == 1
+
+    db("query", req=dict(q, text=dict(text, max_candidates=bound-1)), error="text_candidates")
+    # The last segment contributes a word, not a candidate. Its
+    # expansion still counts after an earlier candidate overflow.
+    short = dict(text, max_expansions=2, max_candidates=1)
+    db("query", req=dict(q, text=short), error="text_expansions")
+    db("query", req=dict(q, text=short, intersects=point(100, -70)), error="text_expansions")
+
+
+def invalid():
+    for geometry, reason in [
+        (None, "expected_geometry"), (dict(type="Feature", geometry=region), "coordinates"),
+        (dict(type="Polygon", coordinates=[ring]), "unsupported_geometry"),
+        (dict(type="MultiPoint", coordinates=[[0, 0]]), "unsupported_geometry"),
+        (dict(region, more=True), "extra_geometry_member"),
+        (point(190, 0), "coordinate_range"), (area(ring[:-1]), "open_ring"),
+        (area(ring[::-1]), "winding"), (line([0, 0], [80, 0]), "unsupported_extent"),
+        (area([[0, 0], [2, 2], [0, 2], [2, 0], [0, 0]]), "self_intersection"),
+    ]:
+        db("query", req=dict(intersects=geometry, limit=0), error=reason)
+    db("query", req=b'{"intersects":{"type":"Point","coordinates":[],"coordinates":[0,0]}}',
+       error="duplicate_key")
+    for cap in [dict(center=[0, 0]), dict(radians=1), dict(center=[0, 0], radians=1)]:
+        db("query", req=dict(cap, intersects=region), error="spatial_condition")
+    db("join", req=dict(left=filtered, relation="intersects"), error="condition")
+
+
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    directory = root / "index"
+    settings = root / "config.json"
+    settings.write_text(json.dumps(config))
+    run("init", directory, settings)
+    invalid()
+    assert db("query", req=dict(intersects=region))[0]["total"] == 0
+    with (root / "input").open("wb") as stream:
+        for g, p in features:
+            feature = dict(type="Feature", id="duplicate", geometry=g, properties=dict(p, visible=True))
+            stream.write(b'\x1e' + json.dumps(feature).encode() + b'\n')
+    run("ingest", root / "input", root / "data.sphere")
+    run("query", root / "data.sphere", req=dict(intersects=region), error="center")
+    receipt, = db("add", root / "input", "one", 1)
+    assert not receipt["rejected"]
+    for step in ["split", "merged", "masked", "compacted"]:
+        if step == "masked":
+            db("delete", req=[2])
+        if step in ["merged", "compacted"]:
+            db("merge")
+        check(step in ["masked", "compacted"])
+    print("literal admission, membership, candidate limits and stored comparisons passed")
