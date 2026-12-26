@@ -11,8 +11,8 @@ priv struct Batch {
 // both limits. An oversized record is consumed without parsing it.
 priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
     mode: u8, scheme: u64, index: bool, stream: bool, config: Option<TextConfig>,
-    distance: Option<DistanceModel>, numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>) -> Batch
-    needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
+    distance: Option<DistanceModel>, numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>)
+    -> Batch needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
     let fields = property_fields(numeric, groups)?
     let builders: Vec<GroupBuilder> = []
     for i in 0..fields.groups.len() { builders.push(group_builder()) }
@@ -39,7 +39,12 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
             if g.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
             property_keys(mut keys, doc.root(), fields)?
             if config is .Some(c) { text_keys(mut analyzed, doc.root(), c)? }
-            if groups is .Some(list) { add_groups(mut builders, list.view_of(), doc.root())? }
+            if groups is .Some(list) {
+                if !add_groups(mut builders, list.view_of(), doc.root())? {
+                    row -= 1
+                    break
+                }
+            }
             if index {
                 let id = (row - base - counts[0] - 1).to_u32()
                 for key in keys { post(mut terms, key, id) }
@@ -50,7 +55,6 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
             counts[g.kind.to_u64()] += 1
         } catch {
             Rejection { reason } => {
-                if reason == "group_size" { fail reject(reason) }
                 counts[0] += 1
                 let msg = "{\"ordinal\":$row,\"reason\":\"$reason\"}\n"
                 if stream { std.sys.Stdio.write_err_bytes(msg)? }
@@ -59,6 +63,7 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
         }
         at = end
     }
+    if at == start && at < input.len { fail reject("group_limit") }
     let data = std.bytes.Bytes.new()
     if index {
         if row - base - counts[0] > 0xffffffff { fail reject("too_many_rows") }
