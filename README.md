@@ -83,7 +83,8 @@ Ingest accepts two optional arguments after the output path:
 The defaults are `e7` and `anchor`. The writer holds the sections in memory.
 The reader maps an immutable file and checks its header, section bounds and
 column endpoints on open. It checks individual slices on access. Audit checks
-section checksums, geometry, index order and expected cell assignments. Audit
+section checksums, geometry, index order and expected cell and property
+assignments. Audit
 a new segment before relying on it. Do not modify a mapped file in place.
 
 Use `verify` in place of `query` to check the spatial candidate set, property

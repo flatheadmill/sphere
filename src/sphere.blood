@@ -103,7 +103,6 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
             return
         }
         if args[0] == "audit" {
-            audit_terms(seg)?
             audit_cells(seg)?
             walk(seg, false)?
         }

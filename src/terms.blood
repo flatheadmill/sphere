@@ -157,7 +157,8 @@ priv fn find_term(terms: Table, key: [u8]) -> [u8] from { terms } fails { Reject
     terms.data[0..0]
 }
 
-priv fn audit_terms(seg: Segment) fails { Rejection } {
+priv fn audit_terms(seg: Segment) -> u64 fails { Rejection } {
+    let count: u64 = 0
     for i in 0..(seg.terms.offsets.len / 8 - 1) {
         let record_data = item(seg.terms, i)?
         let key = term_key(record_data)?
@@ -170,9 +171,34 @@ priv fn audit_terms(seg: Segment) fails { Rejection } {
             let row = std.bytes.load_u32_le(record_data, at).to_u64()
             if row >= seg.rows || row < next { fail reject("term_row") }
             next = row + 1
+            count += 1
             at += 4
         }
     }
+    count
+}
+
+// Every distinct key in the envelope must list the row. Equal total
+// counts then exclude extra postings as well.
+priv fn audit_keys(terms: Table, mut keys: Vec<Vec<u8>>, row: u64) -> u64 fails { Rejection } {
+    keys.sort_unstable_by { a, b => std.bytes.cmp(a, b) }
+    let count: u64 = 0
+    for i in 0..keys.len() {
+        if i > 0 && std.bytes.cmp(keys[i], keys[i - 1]) == .Equal { continue }
+        let rows = find_term(terms, keys[i])?
+        let lo: u64 = 0
+        let hi = rows.len / 4
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if std.bytes.load_u32_le(rows, mid * 4).to_u64() < row { lo = mid + 1 }
+            else { hi = mid }
+        }
+        if lo == rows.len / 4 || std.bytes.load_u32_le(rows, lo * 4).to_u64() != row {
+            fail reject("term_assignment")
+        }
+        count += 1
+    }
+    count
 }
 
 test "numeric equality retains significant digits and distinguishes types" {
@@ -185,6 +211,11 @@ test "numeric equality retains significant digits and distinguishes types" {
     let t = column()
     write_terms(mut t, d)
     let view_terms = table(6, t.offsets, t.data)?
+    assert audit_keys(view_terms, mut keys, 7)? == 6
+    assert try {
+        let _ = audit_keys(view_terms, mut keys, 8)?
+        false
+    } catch { Rejection { .. } => true }
     for key in keys {
         let hits = find_term(view_terms, key)?
         assert hits.len == 4 && std.bytes.load_u32_le(hits, 0) == 7
