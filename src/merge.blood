@@ -47,6 +47,13 @@ priv fn translate(t: Translation, mask: [u8], row: u64) -> Option<u32> fails { R
     .Some(id.to_u32())
 }
 
+priv struct Input {
+    cells: [u8]
+    terms: Table
+    mask: [u8]
+    rows: Translation
+}
+
 // The input index breaks ties. All surviving rows in one input
 // precede every row in the next, even when the keys agree.
 @derive(Copy, Eq, Ord)
@@ -54,29 +61,28 @@ priv struct Head<T> {
     key: T
     index: u64
     at: u64
-    end: u64
 }
 
-priv fn merge_cells(mut out: std.bytes.Bytes, maps: [std.ReadMap], tables: Vec<Translation>)
+priv fn merge_cells(mut out: std.bytes.Bytes, inputs: [Input])
     fails { Rejection } {
     let heap: std.BinaryHeap<std.Reverse<Head<u64>>> = std.BinaryHeap.new()
-    for i in 0..tables.len() {
-        let seg = member(maps, i)?
-        if seg.cells.len == 0 { continue }
-        let head = Head { key: word(seg.cells, 0), index: i, at: seg.cells_at, end: seg.cells_at + seg.cells.len }
+    for i in 0..inputs.len {
+        let cells = inputs[i].cells
+        if cells.len == 0 { continue }
+        let head = Head { key: word(cells, 0), index: i, at: 0u64 }
         heap.push(std.Reverse.new(head))
     }
     while heap.pop() is .Some(top) {
         let head = top.value
         let i = head.index
-        let data = maps[2 * i].view_of()
+        let data = inputs[i].cells
         let row = std.bytes.load_u32_le(data, head.at + 8).to_u64()
-        if translate(tables[i], mask_for(maps, i), row)? is .Some(id) {
+        if translate(inputs[i].rows, inputs[i].mask, row)? is .Some(id) {
             out.push_u64_le(head.key)
             out.push_u32_le(id)
         }
         head.at += 12
-        if head.at < head.end {
+        if head.at < data.len {
             head.key = word(data, head.at)
             heap.push(std.Reverse.new(head))
         }
@@ -90,24 +96,24 @@ priv fn next_term(mut heap: std.BinaryHeap<std.Reverse<Head<Vec<u8>>>>,
     let key = term_key(item(terms, at)?)?
     let copy: Vec<u8> = Vec.with_capacity(key.len)
     copy.push_bytes(key)
-    let head = Head { key: move copy, index, at, end }
+    let head = Head { key: move copy, index, at }
     heap.push(std.Reverse.new(move head))
 }
 
-priv fn merge_terms(mut out: Column, maps: [std.ReadMap], tables: Vec<Translation>)
+priv fn merge_terms(mut out: Column, inputs: [Input])
     fails { Rejection } {
     let heap: std.BinaryHeap<std.Reverse<Head<Vec<u8>>>> = std.BinaryHeap.new()
-    for i in 0..tables.len() { next_term(mut heap, member(maps, i)?.terms, i, 0)? }
+    for i in 0..inputs.len { next_term(mut heap, inputs[i].terms, i, 0)? }
     let started = false
     while heap.pop() is .Some(top) {
         let i = top.value.index
-        let terms = member(maps, i)?.terms
+        let terms = inputs[i].terms
         let data = item(terms, top.value.at)?
         let key = term_key(data)?
         let at = 8 + key.len
         while at < data.len {
             let row = std.bytes.load_u32_le(data, at).to_u64()
-            if translate(tables[i], mask_for(maps, i), row)? is .Some(id) {
+            if translate(inputs[i].rows, inputs[i].mask, row)? is .Some(id) {
                 // Omit a key if every occurrence was deleted.
                 if !started {
                     out.data.push_u64_le(key.len)
@@ -153,11 +159,12 @@ priv fn reserve_payloads(mut b: Builder, maps: [std.ReadMap]) fails { Rejection 
 priv fn merged(maps: [std.ReadMap]) -> Builder fails { Rejection } {
     let b = builder()
     reserve_payloads(mut b, maps)?
-    let tables: Vec<Translation> = []
+    let inputs: Vec<Input> = []
     for i in 0..(maps.len / 2) {
         let seg = member(maps, i)?
         let mask = mask_for(maps, i)
-        tables.push(translation(b.ordinals.len() / 8, seg.rows, mask))
+        let rows = translation(b.ordinals.len() / 8, seg.rows, mask)
+        inputs.push(Input { cells: seg.cells, terms: seg.terms, mask, rows: move rows })
         for row in 0..seg.rows {
             if masked(mask, row) { continue }
             b.ordinals.push_u64_le(word(seg.ordinals, 8 * row))
@@ -167,8 +174,8 @@ priv fn merged(maps: [std.ReadMap]) -> Builder fails { Rejection } {
             finish(mut b.envelopes)
         }
     }
-    merge_cells(mut b.cells, maps, tables)?
-    merge_terms(mut b.terms, maps, tables)?
+    merge_cells(mut b.cells, inputs.view_of())?
+    merge_terms(mut b.terms, inputs.view_of())?
     move b
 }
 
