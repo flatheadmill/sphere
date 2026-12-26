@@ -49,7 +49,14 @@ def feature(g, props):
 box = area([square(0, 0, 10)])
 island = area([square(4, 4, 2)], [square(0, 0, 10), square(2, 2, 6)[::-1]])
 equator = line([-1, 0], [1, 0])
+cap = [[-135, 85], [-45, 85], [45, 85], [135, 85], [-135, 85]]
+hole = [[-135, 88], [-45, 88], [45, 88], [135, 88], [-135, 88]][::-1]
+seam = area([square(42, 0, 6)])
 cases = [
+    (point(0, 90), area([cap]), True),
+    (point(0, 90), area([cap, hole]), False),
+    (area([square(46, 1, 1)]), seam, True),
+    (line([46, 2], [47, 2]), seam, True),
     (point(0, 0), point(0, 0), True),
     (point(0, 0), point(1e-10, 0), False),
     (point(-180, 15), point(180, 15), True),
@@ -122,6 +129,8 @@ def roles(l, r, pairs):
             result = [m["ordinal"] for m in got["matches"]]
         assert got["total"] == len(expected) and result == expected[:limit], (got, expected)
         s = got["stats"]
+        assert s["eligible"] == s["ordered_skips"] + s["settled_skips"] + s["cache_hits"] + s["probe_decodes"]
+        assert s["cache_hits"] + s["probe_decodes"] == s["cap_rejects"] + s["comparisons"]
         assert s["candidates"] >= s["live_candidates"] >= s["eligible"] >= s["comparisons"]
 
 
