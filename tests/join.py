@@ -174,12 +174,23 @@ with tempfile.TemporaryDirectory() as tmp:
         assert pair["left"]["id"] == pair["right"]["id"] == 42
         assert pair["left"]["row"] == 0 and pair["left"]["ordinal"] == 1
         if step == "masked":
-            assert response["stats"]["eligible"] < response["stats"]["candidates"]
+            assert response["stats"]["driver_rows"] == 3
+            assert response["stats"]["probe_rows"] == 2
 
     for bad in [{}, dict(left=a), join(a, drive="either"), join(a, result="both"),
                 join(a, limit=-1), join(a, unknown=1), join({}, b), join(a, dict(path=["x"])),
                 join(dict(path=[], eq=0)), join(a, condition([])), dict(join(a), relation="within")]:
         call("db", directory, "join", request=bad, ok=False)
+    # Coincident rows occupy one cell. A deletion inside the cell is
+    # still applied even when the cell cannot be skipped as a whole.
+    directory = Path(tmp) / "dense"
+    load([feature(point(1, 1), dict(group="a")) for _ in range(133)], 150)
+    call("db", directory, "delete", request=[1, 64, 65, 129])
+    live = [n for n in range(1, 134) if n not in (1, 64, 65, 129)]
+    roles(a, None, [(x, y) for x in live for y in live if x < y])
+    response, = queries([join(a, limit=1)])
+    assert response["stats"]["live_candidates"] < response["stats"]["candidates"]
+
     # A line spanning 59 degrees needs the full chord at its far end.
     # Give the traversal enough postings to subdivide the face.
     directory = Path(tmp) / "reach"
