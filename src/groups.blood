@@ -1,0 +1,209 @@
+namespace sphere
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ChildConfig {
+    name: str
+    kind: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct GroupConfig {
+    path: Vec<str>
+    children: Vec<ChildConfig>
+}
+
+priv fn overlaps(a: [str], b: [str]) -> bool {
+    for i in 0..a.len {
+        if i == b.len { return true }
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn check_groups(groups: Option<Vec<GroupConfig>>, text: Option<TextConfig>,
+    numeric: Option<NumericConfig>) fails { Rejection } {
+    let .Some(list) = groups else { return }
+    if list.len() == 0 || list.len() > 0xffffffff { fail reject("groups") }
+    for i in 0..list.len() {
+        let path = list[i].path.view_of()
+        if path.len == 0 { fail reject("group_path") }
+        for j in 0..i {
+            if overlaps(path, list[j].path.view_of()) { fail reject("group_overlap") }
+        }
+        if text is .Some(c) {
+            for p in c.paths {
+                if overlaps(path, p.view_of()) { fail reject("group_overlap") }
+            }
+        }
+        if numeric is .Some(c) {
+            for p in c.paths {
+                if overlaps(path, p.view_of()) { fail reject("group_overlap") }
+            }
+        }
+        let seen: Map<str, bool> = Map.new()
+        if list[i].children.len() == 0 || list[i].children.len() > 0xffffffff {
+            fail reject("group_children")
+        }
+        for child in list[i].children {
+            if child.name.is_empty() || seen.contains(child.name) ||
+                (child.kind != "string" && child.kind != "number") {
+                fail reject("group_child")
+            }
+            seen.insert(child.name.clone(), true)
+        }
+    }
+}
+
+priv fn child_key(id: u32, child: ChildConfig, value: std.json.DocNode)
+    -> std.bytes.Bytes fails { Rejection } {
+    let key = std.bytes.Bytes.new()
+    if child.kind == "string" {
+        let .Some(s) = value.as_str_bytes() else { fail reject("child_string") }
+        key.push_byte(2)
+        key.push_u32_be(id)
+        key.push_bytes(s)
+    } else {
+        if !value.is_number() { fail reject("child_number") }
+        number_prefix(mut key, id)
+        ordered_decimal(mut key, decimal(value.raw_bytes(), true)?)
+    }
+    move key
+}
+
+priv struct Observation {
+    keys: Vec<Vec<u8>>
+}
+
+// A group path names one array. Unlike an ordinary property path it
+// cannot pass through an array and join several lists of observations.
+priv fn observations(root: std.json.DocNode, group: GroupConfig)
+    -> Vec<Observation> fails { Rejection } {
+    let .Some(props) = root.get("properties") else { fail reject("missing_properties") }
+    if props.is_null() { return [] }
+    observations_at(props, group, 0)?
+}
+
+priv fn observations_at(node: std.json.DocNode, group: GroupConfig, depth: u64)
+    -> Vec<Observation> fails { Rejection } {
+    if depth < group.path.len() {
+        if !node.is_object() { fail reject("group_ancestor") }
+        let .Some(child) = node.get(group.path[depth]) else { return [] }
+        return observations_at(child, group, depth + 1)?
+    }
+    if !node.is_array() { fail reject("group_array") }
+    let result: Vec<Observation> = []
+    let it = node.elems()
+    while it.next(node) is .Some(row) {
+        if !row.is_object() { fail reject("group_object") }
+        let keys: Vec<Vec<u8>> = []
+        for i in 0..group.children.len() {
+            if row.get(group.children[i].name) is .Some(v) {
+                let key = child_key(i.to_u32(), group.children[i], v)?
+                keys.push(key.into_vec())
+            }
+        }
+        result.push(Observation { keys: move keys })
+    }
+    move result
+}
+
+priv fn observation_count(base: u64, count: u64) -> u64 fails { Rejection } {
+    if base > 0xffffffff || count > 0xffffffff - base { fail reject("group_size") }
+    base + count
+}
+
+priv struct GroupBuilder {
+    starts: std.bytes.Bytes
+    count: u64
+    terms: Dictionary
+}
+
+priv fn group_builder() -> GroupBuilder {
+    let starts = std.bytes.Bytes.new()
+    starts.push_u32_le(0)
+    GroupBuilder { starts: move starts, count: 0, terms: dictionary() }
+}
+
+priv fn append_group(mut b: GroupBuilder, rows: [Observation]) {
+    for row in rows {
+        for key in row.keys { post(mut b.terms, key, b.count.to_u32()) }
+        b.count += 1
+    }
+    b.starts.push_u32_le(b.count.to_u32())
+}
+
+// Each group has its own term table. Its postings address observations,
+// never features or observations of another group.
+priv fn write_group(mut out: Column, starts: [u8], count: u64, terms: Column)
+    fails { Rejection } {
+    let keys = terms.offsets.len() / 8 - 1
+    if keys > 0xffffffff { fail reject("group_terms") }
+    out.data.push_u64_le(count)
+    out.data.push_u64_le(keys)
+    out.data.push_bytes(starts)
+    out.data.resize(out.data.len() + padding(starts.len), 0)
+    out.data.push_bytes(terms.offsets)
+    out.data.push_bytes(terms.data)
+    finish(mut out)
+}
+
+@derive(Copy)
+priv struct Group {
+    count: u64
+    starts: [u8]
+    terms: Table
+}
+
+priv fn start_of(group: Group, parent: u64) -> u64 {
+    std.bytes.load_u32_le(group.starts, parent * 4).to_u64()
+}
+
+priv fn span_of(group: Group, parent: u64) -> (u64, u64) fails { Rejection } {
+    let a = start_of(group, parent)
+    let b = start_of(group, parent + 1)
+    if a > b || b > group.count { fail reject("group_bounds") }
+    (a, b)
+}
+
+priv fn read_group(groups: Table, id: u64, parents: u64) -> Group from { groups }
+    fails { Rejection } {
+    let data = item(groups, id)?
+    let size = (parents + 1) * 4
+    let at = 16 + size + padding(size)
+    if data.len < at { fail reject("group_size") }
+    let count = word(data, 0)
+    let keys = word(data, 8)
+    if count > 0xffffffff || keys > 0xffffffff { fail reject("group_size") }
+    let end = at + (keys + 1) * 8
+    if end > data.len { fail reject("group_size") }
+    let terms = table(keys, data[at..end], data[end..data.len])?
+    let g = Group { count, starts: data[16..16 + size], terms }
+    if start_of(g, 0) != 0 || start_of(g, parents) != count { fail reject("group_bounds") }
+    g
+}
+
+test "empty observations retain their places within a parent" {
+    let schema: GroupConfig = std.json.decode_bytes(
+        r#"{"path":["tags"],"children":[{"name":"year","kind":"number"}]}"#) catch {
+        std.json.Bad { .. } => fail reject("group")
+    }
+    let doc = std.json.Doc.parse(r#"{"properties":{"tags":[{},{"year":0},{}]}}"#)?
+    let rows = observations(doc.root(), schema)?
+    let b = group_builder()
+    append_group(mut b, [])
+    append_group(mut b, rows.view_of())
+    let terms = column()
+    write_terms(mut terms, b.terms)
+    let out = column()
+    write_group(mut out, b.starts, b.count, terms)?
+    let g = read_group(table(1, out.offsets, out.data)?, 0, 2)?
+    let (lo, hi) = span_of(g, 1)?
+    assert lo == 0 && hi == 3 && audit_terms(g.terms, g.count)? == 1
+    assert observation_count(0xfffffffe, 1)? == 0xffffffff
+    assert try {
+        let _ = observation_count(0xffffffff, 1)?
+        false
+    } catch { Rejection { .. } => true }
+}
