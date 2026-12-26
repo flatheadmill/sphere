@@ -5,11 +5,13 @@ namespace sphere
 // use a single posting list for each number.
 priv const NUMBER: u8 = 7
 
-priv struct NumericFields {
+priv struct PropertyFields {
     ids: Map<Vec<u8>, u32>
+    groups: Vec<Vec<u8>>
 }
 
-priv fn numeric_fields(config: Option<NumericConfig>) -> NumericFields fails { Rejection } {
+priv fn property_fields(config: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>)
+    -> PropertyFields fails { Rejection } {
     let ids: Map<Vec<u8>, u32> = Map.new()
     if config is .Some(c) {
         if c.paths.len() == 0 || c.paths.len() > 0xffffffff { fail reject("numeric_paths") }
@@ -22,10 +24,18 @@ priv fn numeric_fields(config: Option<NumericConfig>) -> NumericFields fails { R
             ids.insert(key.into_vec(), i.to_u32())
         }
     }
-    NumericFields { ids: move ids }
+    let paths: Vec<Vec<u8>> = []
+    if groups is .Some(list) {
+        for group in list {
+            let key = std.bytes.Bytes.new()
+            for name in group.path { key_part(mut key, name) }
+            paths.push(key.into_vec())
+        }
+    }
+    PropertyFields { ids: move ids, groups: move paths }
 }
 
-priv fn field_number(fields: NumericFields, path: [u8]) -> Option<u32> {
+priv fn field_number(fields: PropertyFields, path: [u8]) -> Option<u32> {
     if fields.ids.index_of_slice_opt(path) is .Some(i) {
         return .Some(fields.ids.values_view()[i])
     }
@@ -52,7 +62,7 @@ priv fn bound_key(n: std.json.DocNode, field: u32, member: str) -> std.bytes.Byt
     move key
 }
 
-priv fn interval(fields: NumericFields, n: std.json.DocNode) -> Interval fails { Rejection } {
+priv fn interval(fields: PropertyFields, n: std.json.DocNode) -> Interval fails { Rejection } {
     let .Some(p) = n.get("path") else { fail reject("range_path") }
     let path = std.bytes.Bytes.new()
     read_path(mut path, p)?

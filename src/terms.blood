@@ -7,7 +7,7 @@ priv fn key_part(mut key: std.bytes.Bytes, name: [u8]) {
     key.push_bytes(name)
 }
 
-priv fn scalar_key(path: [u8], value: std.json.DocNode, fields: NumericFields)
+priv fn scalar_key(path: [u8], value: std.json.DocNode, fields: PropertyFields)
     -> std.bytes.Bytes fails { Rejection } {
     let key = std.bytes.Bytes.with_capacity(path.len + 8)
     if value.is_number() {
@@ -56,13 +56,15 @@ priv fn post(mut d: Dictionary, key: [u8], row: u32) {
 // Stage a whole record before adding any of its postings. A failure in
 // the last property must not leave postings for the next accepted row.
 priv fn collect(mut keys: Vec<Vec<u8>>, mut path_key: std.bytes.Bytes, n: std.json.DocNode,
-    fields: NumericFields) fails { Rejection } {
+    fields: PropertyFields) fails { Rejection } {
     let start = path_key.len()
     if n.is_object() {
         let it = n.fields()
         while it.next(n) is .Some(field) {
             key_part(mut path_key, field.key())
-            collect(mut keys, mut path_key, field.value, fields)?
+            if !group_path(fields, path_key) {
+                collect(mut keys, mut path_key, field.value, fields)?
+            }
             path_key.truncate(start)
         }
     } else if n.is_array() {
@@ -74,7 +76,7 @@ priv fn collect(mut keys: Vec<Vec<u8>>, mut path_key: std.bytes.Bytes, n: std.js
     }
 }
 
-priv fn property_keys(mut keys: Vec<Vec<u8>>, root: std.json.DocNode, fields: NumericFields)
+priv fn property_keys(mut keys: Vec<Vec<u8>>, root: std.json.DocNode, fields: PropertyFields)
     fails { Rejection } {
     keys.clear()
     let .Some(props) = root.get("properties") else { fail reject("missing_properties") }
@@ -181,7 +183,7 @@ test "numeric equality retains significant digits and distinguishes types" {
     let d = dictionary()
     let keys: Vec<Vec<u8>> = []
     let doc = std.json.Doc.parse(r#"{"properties":{"a.b":[3.308e3,3308.0,3308,"3308",true,9007199254740992,9007199254740993],"a":{"b":3308}}}"#)?
-    property_keys(mut keys, doc.root(), numeric_fields(.None)?)?
+    property_keys(mut keys, doc.root(), property_fields(.None, .None)?)?
     for key in keys { post(mut d, key, 7) }
     assert d.lists.len() == 6
     let t = column()

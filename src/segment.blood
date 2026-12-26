@@ -2,8 +2,10 @@ namespace sphere
 
 // Eight lengths and eight checksums follow the fixed fields. A
 // configured segment adds the declaration and two lexical sections.
+// The last two sections, when present, hold the table of groups.
 priv const PLAIN_SECTIONS: u64 = 8
 priv const CONFIG_SECTIONS: u64 = 11
+priv const GROUP_SECTIONS: u64 = 13
 
 priv fn header_len(n: u64) -> u64 { 64 + 16 * n + 8 }
 priv const PROJECTION: u64 = 1
@@ -31,6 +33,7 @@ priv struct Builder {
     cells: std.bytes.Bytes
     terms: Column
     lexical: Column
+    groups: Column
 }
 
 priv fn builder() -> Builder {
@@ -41,6 +44,7 @@ priv fn builder() -> Builder {
         cells: std.bytes.Bytes.new()
         terms: column()
         lexical: column()
+        groups: column()
     }
 }
 
@@ -56,12 +60,13 @@ priv fn padding(n: u64) -> u64 {
     (8 - n % 8) % 8
 }
 
-priv fn columns(b: Builder, config: [u8]) -> [[u8]; 11] from { b, config } {
+priv fn columns(b: Builder, config: [u8]) -> [[u8]; 13] from { b, config } {
     [
         b.ordinals.view_of(), b.geometry.offsets.view_of(), b.envelopes.offsets.view_of(),
         b.geometry.data.view_of(), b.envelopes.data.view_of(), b.cells.view_of(),
         b.terms.offsets.view_of(), b.terms.data.view_of(), config,
-        b.lexical.offsets.view_of(), b.lexical.data.view_of()
+        b.lexical.offsets.view_of(), b.lexical.data.view_of(),
+        b.groups.offsets.view_of(), b.groups.data.view_of()
     ]
 }
 
@@ -74,7 +79,8 @@ priv fn header(sections: [[u8]], records: u64, scheme: u64, version: u8) -> std.
         1 => "SPHERE01"
         2 => "SPHERE02"
         3 => "SPHERE03"
-        _ => "SPHERE04"
+        4 => "SPHERE04"
+        _ => "SPHERE05"
     })
     out.push_u64_le(len)
     out.push_u64_le(PROJECTION)
@@ -90,13 +96,15 @@ priv fn header(sections: [[u8]], records: u64, scheme: u64, version: u8) -> std.
     out
 }
 
-priv fn section_count(config: [u8]) -> u64 {
-    if config.len == 0 { PLAIN_SECTIONS } else { CONFIG_SECTIONS }
+priv fn section_count(version: u8) -> u64 {
+    if version == 1 { PLAIN_SECTIONS }
+    else if version == 5 { GROUP_SECTIONS }
+    else { CONFIG_SECTIONS }
 }
 
 priv fn assemble(b: Builder, records: u64, scheme: u64, config: [u8], version: u8) -> std.bytes.Bytes {
     let all = columns(b, config)
-    let sections = all[0..section_count(config)]
+    let sections = all[0..section_count(version)]
     let h = header(sections, records, scheme, version)
     let out = std.bytes.Bytes.with_capacity(word(h, 8))
     out.push_bytes(h)
@@ -123,6 +131,7 @@ priv struct Segment {
     cells: [u8]
     terms: Table
     lexical: Table
+    groups: Table
     config: [u8]
     version: u8
     stamp: u64
@@ -155,8 +164,9 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
         else if std.bytes.cmp(magic, "SPHERE02") == .Equal { 2 }
         else if std.bytes.cmp(magic, "SPHERE03") == .Equal { 3 }
         else if std.bytes.cmp(magic, "SPHERE04") == .Equal { 4 }
+        else if std.bytes.cmp(magic, "SPHERE05") == .Equal { 5 }
         else { fail reject("segment_header") }
-    let n = if version == 1 { PLAIN_SECTIONS } else { CONFIG_SECTIONS }
+    let n = section_count(version)
     let size = header_len(n)
     if data.len < size || word(data, 8) != data.len ||
         word(data, 16) != PROJECTION || word(data, 56) != POLICY ||
@@ -168,7 +178,7 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
     let terms = word(data, 40)
     let scheme = word(data, 48)
     if rows > 0xffffffff || rows > records || scheme > 2 { fail reject("segment_counts") }
-    let sections: [[u8]; 11] = [data[0..0]; 11]
+    let sections: [[u8]; 13] = [data[0..0]; 13]
     let at = size
     for i in 0..n {
         let len = word(data, 64 + 8 * i)
@@ -186,9 +196,18 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
         fail reject("segment_size")
     }
     let exact = table(terms, sections[6], sections[7])?
-    let lexical = if n == CONFIG_SECTIONS {
+    let lexical = if n >= CONFIG_SECTIONS {
         if sections[8].len == 0 || sections[9].len < 8 { fail reject("lexical_sections") }
         table(sections[9].len / 8 - 1, sections[9], sections[10])?
+    } else {
+        table(0, sections[6][0..8], data[0..0])?
+    }
+    let groups = if n == GROUP_SECTIONS {
+        if sections[11].len < 16 { fail reject("group_sections") }
+        let count = sections[11].len / 8 - 1
+        let t = table(count, sections[11], sections[12])?
+        for id in 0..count { let _ = read_group(t, id, rows)? }
+        t
     } else {
         table(0, sections[6][0..8], data[0..0])?
     }
@@ -197,7 +216,7 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
         geometry: table(rows, sections[1], sections[3])?,
         envelopes: table(rows, sections[2], sections[4])?,
         cells: sections[5],
-        terms: exact, lexical, version, config: sections[8], stamp: word(data, size - 8)
+        terms: exact, lexical, groups, version, config: sections[8], stamp: word(data, size - 8)
     }
 }
 
@@ -218,10 +237,11 @@ test "open checks the directory before exposing records" {
 // A standalone segment has no inventory to check its declaration.
 priv fn segment_config(seg: Segment) -> DirectoryConfig fails { Rejection } {
     if seg.version == 1 {
-        return DirectoryConfig { text: .None, distance: .None, numeric: .None }
+        return DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None }
     }
     let c = read_declaration(seg.config)?
-    if seg.version != version(c.text, c.distance, c.numeric) { fail reject("segment_config") }
+    if seg.version != version(c.text, c.distance, c.numeric, c.groups) ||
+        !group_count_agrees(seg, c.groups) { fail reject("segment_config") }
     move c
 }
 
@@ -255,12 +275,20 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
     let expected: u64 = 0
     let actual = if dump { 0u64 } else { audit_terms(seg.terms, seg.rows)? }
     let config: Option<TextConfig> = .None
-    let fields = numeric_fields(.None)?
+    let fields = property_fields(.None, .None)?
+    let groups: Option<Vec<GroupConfig>> = .None
+    let actual_children: u64 = 0
+    let children: u64 = 0
     let lexical: u64 = 0
     let postings: u64 = 0
     if !dump && seg.config.len > 0 {
         let c = segment_config(seg)?
-        fields = numeric_fields(c.numeric)?
+        fields = property_fields(c.numeric, c.groups)?
+        for id in 0..fields.groups.len() {
+            let group = read_group(seg.groups, id, seg.rows)?
+            actual_children += audit_terms(group.terms, group.count)?
+        }
+        groups = move c.groups
         config = move c.text
         if config is .Some(_) { require_analyzer()? }
         lexical = audit_terms(seg.lexical, seg.rows)?
@@ -288,6 +316,17 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
             topology(g)?
             property_keys(mut keys, doc.root(), fields)?
             terms += audit_keys(seg.terms, mut keys, row)?
+            if groups is .Some(list) {
+                for id in 0..list.len() {
+                    let group = read_group(seg.groups, id, seg.rows)?
+                    let (a, b) = span_of(group, row)?
+                    let rows = observations(doc.root(), list[id])?
+                    if b - a != rows.len() { fail reject("group_length") }
+                    for i in 0..rows.len() {
+                        children += audit_keys(group.terms, mut rows[i].keys, a + i)?
+                    }
+                }
+            }
             if config is .Some(c) {
                 text_keys(mut keys, doc.root(), c)?
                 postings += audit_keys(seg.lexical, mut keys, row)?
@@ -295,7 +334,9 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
             if seg.scheme != 0 { expected += audit_postings(seg, g, row)? }
         }
     }
-    if actual != terms || lexical != postings { fail reject("term_count") }
+    if actual != terms || lexical != postings || actual_children != children {
+        fail reject("term_count")
+    }
     if !dump && expected != seg.cells.len / 12 { fail reject("cell_count") }
     if dump && out.len() > 0 { std.sys.Stdio.write_out(out)? }
 }

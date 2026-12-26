@@ -11,9 +11,11 @@ priv struct Batch {
 // both limits. An oversized record is consumed without parsing it.
 priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
     mode: u8, scheme: u64, index: bool, stream: bool, config: Option<TextConfig>,
-    distance: Option<DistanceModel>, numeric: Option<NumericConfig>) -> Batch
+    distance: Option<DistanceModel>, numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>) -> Batch
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
-    let fields = numeric_fields(numeric)?
+    let fields = property_fields(numeric, groups)?
+    let builders: Vec<GroupBuilder> = []
+    for i in 0..fields.groups.len() { builders.push(group_builder()) }
     let b = builder()
     let terms = dictionary()
     let lexical = dictionary()
@@ -37,6 +39,7 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
             if g.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
             property_keys(mut keys, doc.root(), fields)?
             if config is .Some(c) { text_keys(mut analyzed, doc.root(), c)? }
+            if groups is .Some(list) { add_groups(mut builders, list.view_of(), doc.root())? }
             if index {
                 let id = (row - base - counts[0] - 1).to_u32()
                 for key in keys { post(mut terms, key, id) }
@@ -47,6 +50,7 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
             counts[g.kind.to_u64()] += 1
         } catch {
             Rejection { reason } => {
+                if reason == "group_size" { fail reject(reason) }
                 counts[0] += 1
                 let msg = "{\"ordinal\":$row,\"reason\":\"$reason\"}\n"
                 if stream { std.sys.Stdio.write_err_bytes(msg)? }
@@ -61,8 +65,13 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
         write_terms(mut b.terms, terms)
         write_cells(mut b.cells, mut cells)
         write_terms(mut b.lexical, lexical)
-        data = assemble(b, row, scheme, declaration(config, distance, numeric),
-            version(config, distance, numeric))
+        for group in builders {
+            let table = column()
+            write_terms(mut table, group.terms)
+            write_group(mut b.groups, group.starts, group.count, table)?
+        }
+        data = assemble(b, row, scheme, declaration(config, distance, numeric, groups),
+            version(config, distance, numeric, groups))
     }
     Batch { next: at, counts, errors: move errors, data: move data }
 }
@@ -110,7 +119,7 @@ priv fn partition(dir: str, mut inv: Inventory, mut r: Receipt, data: [u8])
     while at < data.len {
         let base = inv.records
         let b = build_batch(data, at, base, r.batch, r.budget, E7, ANCHOR, true, false,
-            inv.text, inv.distance, inv.numeric)?
+            inv.text, inv.distance, inv.numeric, inv.groups)?
         source.update(data[at..b.next])
         at = b.next
         let accepted = b.counts[1] + b.counts[2] + b.counts[3]

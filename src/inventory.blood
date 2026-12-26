@@ -58,6 +58,7 @@ priv struct Inventory {
     @std.Json(default: true) text: Option<TextConfig>
     @std.Json(default: true) distance: Option<DistanceModel>
     @std.Json(default: true) numeric: Option<NumericConfig>
+    @std.Json(default: true) groups: Option<Vec<GroupConfig>>
 }
 
 priv fn filename(dir: str, db: u64, key: u64) -> str {
@@ -101,6 +102,7 @@ priv fn write_parts(path: str, data: [u8], sections: [[u8]]) needs { std.sys.Fs,
 }
 
 priv fn inventory_format(inv: Inventory) -> str {
+    if inv.groups is .Some(_) { return "SPHINV05" }
     if inv.numeric is .Some(_) { return "SPHINV04" }
     if inv.distance is .Some(_) { return "SPHINV03" }
     if inv.text is .Some(_) { "SPHINV02" } else { "SPHINV01" }
@@ -145,7 +147,7 @@ priv fn initialize(path: str, move config: DirectoryConfig) needs { std.sys.Fs, 
     let inv = Inventory {
         directory: nonce, generation: 0, serial: 0, records: 0,
         live: 0, entries: [], receipts: [], text: move config.text, distance: config.distance,
-        numeric: move config.numeric
+        numeric: move config.numeric, groups: move config.groups
     }
     publish(stage, mut inv)?
     Events.phase("before_init")?
@@ -168,7 +170,8 @@ priv fn register(mut seen: Map<u64, bool>, key: u64, serial: u64) fails { Reject
 priv fn validate(inv: Inventory) fails { Rejection } {
     if inv.text is .Some(c) { check_config(c)? }
     if inv.distance is .Some(d) { check_radius(d)? }
-    let _ = numeric_fields(inv.numeric)?
+    check_groups(inv.groups, inv.text, inv.numeric)?
+    let _ = property_fields(inv.numeric, inv.groups)?
     if inv.generation == 0 || inv.serial == 0 { fail reject("inventory_generation") }
     let seen: Map<u64, bool> = Map.new()
     let tokens: Map<str, bool> = Map.new()
@@ -243,13 +246,13 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>, aud
         defer std.ReadMap.close(move log)?
         validate_log(r.log, log.view_of(), audit)?
     }
-    let config = declaration(inv.text, inv.distance, inv.numeric)
+    let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
     for e in inv.entries {
         maps.push(map_file(filename(dir, inv.directory, e.file.key), e.file.bytes)?)
         let bytes = maps.view_of()[maps.len() - 1].view_of()
         let seg = open_segment(bytes, audit)?
-        if seg.version != version(inv.text, inv.distance, inv.numeric) ||
-            !same_declaration(seg.config, config) {
+        if seg.version != version(inv.text, inv.distance, inv.numeric, inv.groups) ||
+            !same_declaration(seg.config, config) || !group_count_agrees(seg, inv.groups) {
             fail reject("segment_config")
         }
         if seg.stamp != e.file.stamp || seg.scheme != ANCHOR || seg.rows != e.rows ||

@@ -81,7 +81,7 @@ priv struct Selection {
     range: Option<RangeStats>
 }
 
-priv fn selector(inv: Inventory, n: std.json.DocNode, fields: NumericFields, query: bool)
+priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, query: bool)
     -> Selector fails { Rejection } {
     let key = std.bytes.Bytes.new()
     let count: u64 = 0
@@ -272,7 +272,7 @@ priv fn verify_strings(mut stats: TextStats, plan: TextPlan, seg: Segment, mut r
 
 // The verify command reads the properties and geometry directly.
 // It does not use either term table to decide which rows to check.
-priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits, fields: NumericFields)
+priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits, fields: PropertyFields)
     fails { Rejection } {
     let doc = std.json.Doc.new()
     let g = empty_geometry()
@@ -356,7 +356,7 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         text = .Some(move work.stats)
     }
     if compare {
-        let fields = numeric_fields(inv.numeric)?
+        let fields = property_fields(inv.numeric, inv.groups)?
         for i in 0..rows.len() {
             check_membership(plan, member(maps, i)?, mask_for(maps, i), rows[i], fields)?
         }

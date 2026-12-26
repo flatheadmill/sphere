@@ -207,3 +207,27 @@ test "empty observations retain their places within a parent" {
         false
     } catch { Rejection { .. } => true }
 }
+
+priv fn group_count_agrees(seg: Segment, groups: Option<Vec<GroupConfig>>) -> bool {
+    let count = seg.groups.offsets.len / 8 - 1
+    if groups is .Some(list) { count == list.len() } else { count == 0 }
+}
+
+priv fn group_path(fields: PropertyFields, path: [u8]) -> bool {
+    for p in fields.groups {
+        if path.len >= p.len() && std.bytes.cmp(path[0..p.len()], p) == .Equal { return true }
+    }
+    false
+}
+
+// Validate all groups before writing any part of this parent.
+priv fn add_groups(mut builders: Vec<GroupBuilder>, groups: [GroupConfig], root: std.json.DocNode)
+    fails { Rejection } {
+    let staged: Vec<Vec<Observation>> = []
+    for i in 0..groups.len {
+        let rows = observations(root, groups[i])?
+        let _ = observation_count(builders[i].count, rows.len())?
+        staged.push(move rows)
+    }
+    for i in 0..groups.len { append_group(mut builders[i], staged[i].view_of()) }
+}

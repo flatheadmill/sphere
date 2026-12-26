@@ -442,7 +442,7 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
     let plan = plan_join(request, inv.distance)?
     let .Some(lhs) = request.get("left") else { fail reject("left") }
-    let fields = numeric_fields(inv.numeric)?
+    let fields = property_fields(inv.numeric, inv.groups)?
     let left_plan = selector(inv, lhs, fields, false)?
     let right_plan: Option<Selector> = .None
     if request.get("right") is .Some(rhs) {
