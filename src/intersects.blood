@@ -73,8 +73,9 @@ priv fn contains_point(s: Shape, p: V) -> bool {
     false
 }
 
-// If the boundaries missed, one sample per connected component
-// decides containment. A member in another member's hole is separate.
+// A sample in the other area proves intersection immediately.
+// If no arcs meet, one sample per connected component also suffices
+// to rule out containment. A member in a hole is a separate component.
 priv fn contains_sample(area: Shape, other: Geometry) -> bool {
     if area.geometry.kind != AREA { return false }
     if other.kind == LINE { return contains_point(area, other.vertices[0].p) }
@@ -87,6 +88,7 @@ priv fn contains_sample(area: Shape, other: Geometry) -> bool {
 priv fn intersects(a: Shape, b: Shape, mut edge_pairs: u64) -> bool {
     if a.geometry.kind == POINT { return contains_point(b, a.geometry.vertices[0].p) }
     if b.geometry.kind == POINT { return contains_point(a, b.geometry.vertices[0].p) }
+    if contains_sample(a, b.geometry) || contains_sample(b, a.geometry) { return true }
     for i in 0..a.ends.len() {
         let u = a.geometry.vertices[i].p
         let v = a.geometry.vertices[a.ends[i]].p
@@ -96,7 +98,7 @@ priv fn intersects(a: Shape, b: Shape, mut edge_pairs: u64) -> bool {
                 b.geometry.vertices[b.ends[j]].p) { return true }
         }
     }
-    contains_sample(a, b.geometry) || contains_sample(b, a.geometry)
+    false
 }
 
 test "straddling both great circles does not select the same crossing" {
