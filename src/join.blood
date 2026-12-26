@@ -272,19 +272,19 @@ priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { 
     let cache = probe_cache()
     let ranges: CellRanges = std.Default.default()
     for i in 0..parts.len {
-        for k in 0..parts[i].drivers.words.len() {
-            let pending = parts[i].drivers.words[k]
-            while pending != 0 {
-                let row = k * 64 + pending.trailing_zeros()
-                pending = pending & (pending - 1)
-                let driver = Address { index: i, row }
-                decode_shape(mut a, parts[i].seg, row)?
-                result.stats.driver_decodes += 1
-                result.stats.vertices += a.geometry.vertices.len()
-                probe_segments(parts, plan, driver, a, mut cache, mut ranges, mut result)?
-                if !plan.pairs && !plan.return_driver && result.total == result.stats.probe_rows {
-                    return
-                }
+        // Drivers in the same neighborhood can reuse prepared probes.
+        // The result order comes from addresses, not this traversal.
+        for at in 0..parts[i].seg.rows {
+            let row = std.bytes.load_u32_le(parts[i].seg.cells, at * 12 + 8).to_u64()
+            if row >= parts[i].seg.rows { fail reject("posting_row") }
+            if !has(parts[i].drivers, row) { continue }
+            let driver = Address { index: i, row }
+            decode_shape(mut a, parts[i].seg, row)?
+            result.stats.driver_decodes += 1
+            result.stats.vertices += a.geometry.vertices.len()
+            probe_segments(parts, plan, driver, a, mut cache, mut ranges, mut result)?
+            if !plan.pairs && !plan.return_driver && result.total == result.stats.probe_rows {
+                return
             }
         }
     }
