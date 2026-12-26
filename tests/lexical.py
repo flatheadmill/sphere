@@ -86,6 +86,11 @@ with tempfile.TemporaryDirectory() as work:
         assert not (tmp / "bad").exists()
     declaration.write_text(json.dumps(config))
 
+    directory = tmp / "empty"
+    call("init", directory, declaration)
+    check(text("empty"), [], 0, 0)
+    assert db("join", request=dict(relation="intersects", left=text("empty")))["total"] == 0
+
     rows = [record(["Interstate 90", ["Memorial Highway", "Interstate 90"]]),
             record("Highway, 42: INTERSTATE", 1),
             record("Riverside Park", kind="green"),
@@ -119,7 +124,8 @@ with tempfile.TemporaryDirectory() as work:
         check(text("rivers", edits="exact"), [])
         check(text("caxxxx"), [])
         check(text("YX"), [])
-        check(text("Xy " * 32), [12])
+        scans = len(db("inspect")["entries"])
+        assert check(text("Xy " * 32, max_scans=scans), [12])["text"]["scans"] == scans
         check(text("FIRST place", path=["names", "a.b"]), [6])
         check(text("first second", path=["names", "a.b"]), [], 1)
         check(text("CAF\u00c9", edits="exact"), [8])
@@ -153,6 +159,11 @@ with tempfile.TemporaryDirectory() as work:
             for right in [text("Riversdie"), dict(path=["kind"], eq="other")]:
                 result = db("join", request=dict(join, right=right))
                 assert result["total"] == 1 and result["left_text"]["verified"] == 4
+            green = dict(text("park"), path=["kind"], eq="green")
+            other = dict(text("park"), path=["kind"], eq="other")
+            both = db("join", request=dict(join, left=green, right=other))
+            assert both["total"] == 1 and both["left_text"]["verified"] == 2
+            assert both["right_text"]["verified"] == 1
             result = db("join", request=join)
             assert result["total"] == 1 and "right_text" not in result
             assert db("join", request=dict(join, right=text("park")))["total"] == 2

@@ -175,8 +175,8 @@ Exceeding either limit fails the request, even if the output limit is
 zero. A bound of 50 candidates can be exceeded even when no stored string
 matches all the words. Two optional physical limits are `max_scans`
 (default 2,000,000) and `max_postings` (default 20,000,000). A scan is
-one dictionary entry examined on the path in fuzzy mode or one word
-lookup per segment in exact mode. Physical limits count repeated work
+one dictionary entry examined on the path, or one word lookup per segment
+when no query word allows an edit. Physical limits count repeated work
 across segments and include deleted postings. Merging can reduce that work.
 
 The response reports these counts under `text`, or `left_text` and

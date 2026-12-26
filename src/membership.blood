@@ -40,10 +40,15 @@ priv fn text_plan(inv: Inventory, n: std.json.DocNode) -> TextPlan fails { Rejec
     analyze(mut tokens, req.query, true)?
     tokens.sort_unstable_by { a, b => std.bytes.cmp(a, b) }
     let words: Vec<Vec<u32>> = []
+    let short = true
     for i in 0..tokens.len() {
         if i > 0 && std.bytes.cmp(tokens[i], tokens[i - 1]) == .Equal { continue }
-        words.push(scalars(tokens[i])?)
+        let codes = scalars(tokens[i])?
+        if allowance(codes.len()) != 0 { short = false }
+        words.push(move codes)
     }
+    // When no word allows an edit, look up the keys directly.
+    if short { exact = true }
     let required = (1u64 << words.len()) - 1
     TextPlan { request: move req, field: field.to_u32(), words: move words, required, exact }
 }
@@ -181,12 +186,12 @@ priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
     if work.excess_rows { return bits(0) }
     let exact = if key.len == 0 { bits(0) } else { filter_rows(seg, key)? }
     let spatial = bits(0)
-    if window is .Some(q) { spatial = candidates(seg, q)? }
     let rows = bits(seg.rows)
     let g = empty_geometry()
     for row in 0..seg.rows {
         if flags[row].to_u64() != plan.required || (key.len != 0 && !has(exact, row)) { continue }
         if window is .Some(q) {
+            if spatial.size == 0 { spatial = candidates(seg, q)? }
             if !has(spatial, row) { continue }
             work.stats.geometry_decodes += 1
             decode_geometry(mut g, item(seg.geometry, row)?, false)?
