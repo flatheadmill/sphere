@@ -1,0 +1,135 @@
+namespace sphere
+
+// Each condition can match a different value. Both ends of one
+// interval must match the same value.
+priv fn matches_keys(exact: [Vec<u8>], ranges: [Interval], keys: [Vec<u8>]) -> bool {
+    for key in exact {
+        let found = for k in keys {
+            if std.bytes.cmp(k, key) == .Equal { break true }
+        } else { false }
+        if !found { return false }
+    }
+    for interval in ranges {
+        let found = for k in keys {
+            if in_range(interval, k) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn intersect_rows(mut keep: Bits, other: Bits) {
+    for i in 0..keep.words.len() { keep.words[i] = keep.words[i] & other.words[i] }
+}
+
+@derive(Copy)
+priv struct PostingEntry {
+    at: u64
+    value: u64
+}
+
+// Find the first entry at least target, starting near the previous
+// hit. Both posting lists and parent boundaries are increasing u32s.
+priv fn seek_entry(data: [u8], start: u64, target: u64, mut reads: u64) -> PostingEntry {
+    let end = data.len / 4
+    let lo = start
+    let hi = start
+    let step: u64 = 1
+    let value = std.u64.MAX
+    while hi < end {
+        reads += 1
+        let probe = std.bytes.load_u32_le(data, hi * 4).to_u64()
+        if probe >= target {
+            value = probe
+            break
+        }
+        lo = hi + 1
+        hi += step
+        step *= 2
+    }
+    if hi > end { hi = end }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        reads += 1
+        let probe = std.bytes.load_u32_le(data, mid * 4).to_u64()
+        if probe < target { lo = mid + 1 }
+        else {
+            value = probe
+            hi = mid
+        }
+    }
+    PostingEntry { at: lo, value }
+}
+
+@derive(Copy, Default, std.Json)
+priv struct ExactStats {
+    postings: u64
+    reads: u64
+    drives: u64
+}
+
+// Read the shortest list in order. A document can be discarded as
+// soon as any other list passes it. Keep the request order for counts.
+priv fn exact_rows(seg: Segment, mask: [u8], keys: [Vec<u8>], mut stats: Vec<ExactStats>)
+    -> Bits fails { Rejection } {
+    let rows = bits(seg.rows)
+    let lists: Vec<[u8]> = []
+    let order: Vec<u64> = []
+    for i in 0..keys.len {
+        let list = find_term(seg.terms, keys[i])?
+        lists.push(list)
+        order.push(i)
+        stats[i].postings += list.len / 4
+    }
+    order.sort_unstable_by { i, j =>
+        if lists[i].len != lists[j].len { lists[i].len.cmp(lists[j].len) }
+        else {
+            let by_key = std.bytes.cmp(keys[i], keys[j])
+            if by_key == .Equal { i.cmp(j) } else { by_key }
+        }
+    }
+    let first = order[0]
+    stats[first].drives += 1
+    let positions: Vec<Option<PostingEntry>> = Vec.filled(keys.len, .None)
+    let next: u64 = 0
+    for i in 0..(lists[first].len / 4) {
+        let row = std.bytes.load_u32_le(lists[first], i * 4).to_u64()
+        stats[first].reads += 1
+        if row >= seg.rows || row < next { fail reject("term_row") }
+        next = row + 1
+        if masked(mask, row) { continue }
+        let hit = for k in 1..order.len() {
+            let j = order[k]
+            // Several driver rows can fall in the same gap.
+            let start: u64 = 0
+            if positions[j] is .Some(last) {
+                if last.value > row { break false }
+                if last.value == row { continue }
+                start = last.at + 1
+            }
+            let entry = seek_entry(lists[j], start, row, mut stats[j].reads)
+            if entry.at == lists[j].len / 4 { return move rows }
+            if entry.value >= seg.rows { fail reject("term_row") }
+            positions[j] = .Some(entry)
+            if entry.value != row { break false }
+        } else { true }
+        if hit { mark(mut rows, row)? }
+    }
+    move rows
+}
+
+test "a seek returns the first remaining entry at or above the target" {
+    let data = std.bytes.Bytes.new()
+    for i in 0..40 { data.push_u32_le((i / 3).to_u32()) }
+    for start in 0..41 {
+        for target in 0..16 {
+            let reads: u64 = 0
+            let entry = seek_entry(data, start, target, mut reads)
+            let expected = start
+            while expected < 40 && expected / 3 < target { expected += 1 }
+            assert entry.at == expected
+            if expected < 40 { assert entry.value == expected / 3 }
+            assert reads <= 40 - start
+        }
+    }
+}

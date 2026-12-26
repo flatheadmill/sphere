@@ -57,28 +57,14 @@ priv fn row_scopes(inv: Inventory, n: std.json.DocNode, fields: PropertyFields)
 
 // Verification reads an object at a time without using observation
 // numbers or their index. Every condition must hold on that object.
-priv fn matches_observation(plan: Scope, row: Observation) -> bool {
-    for exact in plan.exact {
-        let found = for key in row.keys {
-            if std.bytes.cmp(key, exact) == .Equal { break true }
-        } else { false }
-        if !found { return false }
-    }
-    for interval in plan.ranges {
-        let found = for key in row.keys {
-            if in_range(interval, key) { break true }
-        } else { false }
-        if !found { return false }
-    }
-    true
-}
-
 priv fn stored_scopes(scopes: [Scope], groups: [GroupConfig], root: std.json.DocNode)
     -> bool fails { Rejection } {
     for plan in scopes {
         let rows = observations(root, groups[plan.group])?
         let found = for row in rows {
-            if matches_observation(plan, row) { break true }
+            if matches_keys(plan.exact.view_of(), plan.ranges.view_of(), row.keys.view_of()) {
+                break true
+            }
         } else { false }
         if !found { return false }
     }
@@ -95,25 +81,9 @@ priv struct ScopeStats {
     ns: u64
 }
 
-// Find the first entry at least target, starting near the previous
-// hit. Both posting lists and parent boundaries are increasing u32s.
 priv fn advance(data: [u8], start: u64, target: u64) -> u64 {
-    let end = data.len / 4
-    let lo = start
-    let hi = start
-    let step: u64 = 1
-    while hi < end && std.bytes.load_u32_le(data, hi * 4).to_u64() < target {
-        lo = hi + 1
-        hi += step
-        step *= 2
-    }
-    if hi > end { hi = end }
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if std.bytes.load_u32_le(data, mid * 4).to_u64() < target { lo = mid + 1 }
-        else { hi = mid }
-    }
-    lo
+    let reads: u64 = 0
+    seek_entry(data, start, target, mut reads).at
 }
 
 @derive(Copy)
@@ -141,10 +111,6 @@ priv fn project(mut found: Bits, mut cursor: ParentCursor, group: Group, mask: [
         mark(mut found, parent)?
         stats.live_rows += 1
     }
-}
-
-priv fn intersect_rows(mut keep: Bits, other: Bits) {
-    for i in 0..keep.words.len() { keep.words[i] = keep.words[i] & other.words[i] }
 }
 
 // The only set that leaves this scope is a set of live parents.

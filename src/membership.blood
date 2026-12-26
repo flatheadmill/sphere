@@ -68,33 +68,68 @@ priv struct TextStats {
 }
 
 priv struct Selector {
-    key: std.bytes.Bytes
+    exact: Vec<Vec<u8>>
+    ranges: Vec<Interval>
+    exact_list: bool
+    single_range: bool
     text: Option<TextPlan>
-    range: Option<Interval>
     scopes: Vec<Scope>
     window: Option<Cap>
     limit: u64
 }
 
-priv struct Selection {
-    rows: Vec<Bits>
+@derive(Default)
+priv struct SelectionStats {
+    exact: Vec<ExactStats>
+    ranges: Vec<RangeStats>
+    single_range: bool
     text: Option<TextStats>
-    range: Option<RangeStats>
     scopes: Vec<ScopeStats>
     geometry_decodes: u64
 }
 
+@derive(Default)
+priv struct Selection {
+    rows: Vec<Bits>
+    stats: SelectionStats
+}
+
+priv fn exact_key(n: std.json.DocNode, fields: PropertyFields) -> Vec<u8> fails { Rejection } {
+    let .Some(path) = n.get("path") else { fail reject("path") }
+    let key = std.bytes.Bytes.new()
+    condition(mut key, n, path, fields)?
+    key.into_vec()
+}
+
 priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, query: bool)
     -> Selector fails { Rejection } {
-    let key = std.bytes.Bytes.new()
     let count: u64 = 0
-    if n.get("path") is .Some(path) {
-        condition(mut key, n, path, fields)?
+    let exact: Vec<Vec<u8>> = []
+    let ranges: Vec<Interval> = []
+    let exact_list = n.get("exact") is .Some(_)
+    let single_range = n.get("range") is .Some(_)
+    if n.get("exact") is .Some(list) {
+        if !list.is_array() || list.len() == 0 ||
+            n.get("path") is .Some(_) || n.get("eq") is .Some(_) { fail reject("exact") }
+        let it = list.elems()
+        while it.next(list) is .Some(leaf) {
+            if !leaf.is_object() || leaf.len() != 2 { fail reject("exact_members") }
+            exact.push(exact_key(leaf, fields)?)
+        }
+        count += 1
+    } else if n.get("path") is .Some(_) {
+        exact.push(exact_key(n, fields)?)
         count += 2
     }
-    let range: Option<Interval> = .None
-    if n.get("range") is .Some(r) {
-        range = .Some(interval(fields, r)?)
+    if n.get("ranges") is .Some(list) {
+        if !list.is_array() || list.len() == 0 || single_range { fail reject("ranges") }
+        let it = list.elems()
+        while it.next(list) is .Some(leaf) {
+            ranges.push(interval(fields, leaf)?)
+        }
+        count += 1
+    } else if n.get("range") is .Some(r) {
+        ranges.push(interval(fields, r)?)
         count += 1
     }
     let scopes: Vec<Scope> = []
@@ -123,7 +158,8 @@ priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, qu
         }
     }
     if n.len() != count { fail reject(if query { "query_member" } else { "condition" }) }
-    Selector { key: move key, text: move text, range: move range, scopes: move scopes, window, limit }
+    Selector { exact: move exact, ranges: move ranges, exact_list, single_range,
+        text: move text, scopes: move scopes, window, limit }
 }
 
 // A stored token may satisfy several distinct query tokens.
@@ -298,17 +334,9 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
             let .Some(list) = groups else { fail reject("groups_unconfigured") }
             hit = stored_scopes(plan.scopes.view_of(), list.view_of(), doc.root())?
         }
-        if hit && (plan.key.len() != 0 || plan.range is .Some(_)) {
+        if hit && (plan.exact.len() > 0 || plan.ranges.len() > 0) {
             property_keys(mut keys, doc.root(), fields)?
-            let exact = plan.key.len() == 0
-            let numeric = plan.range is .None
-            for k in keys {
-                if std.bytes.cmp(k, plan.key) == .Equal { exact = true }
-                if plan.range is .Some(r) {
-                    if in_range(r, k) { numeric = true }
-                }
-            }
-            hit = exact && numeric
+            hit = matches_keys(plan.exact.view_of(), plan.ranges.view_of(), keys.view_of())
         }
         if hit && plan.window is .Some(q) {
             decode_geometry(mut g, item(seg.geometry, row)?, false)?
@@ -318,39 +346,37 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
     }
 }
 
-priv fn apply_mask(mut rows: Bits, mask: [u8]) {
-    if mask.len == 0 { return }
-    for i in 0..rows.words.len() {
-        rows.words[i] = rows.words[i] & (word(mask, i * 8) ^ std.u64.MAX)
-    }
-}
-
 // Return only live rows, whether the caller is a query or a join.
 priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare: bool)
     -> Selection fails { Rejection } {
     let started = std.perf.now_ns()
     let work = Expansion { seen: Map.new(), excess_rows: false, stats: std.Default.default() }
-    let numeric: RangeStats = std.Default.default()
-    let scopes: Vec<ScopeStats> = Vec.filled(plan.scopes.len(), std.Default.default())
+    let stats: SelectionStats = std.Default.default()
+    stats.single_range = plan.single_range
+    stats.exact = Vec.filled(plan.exact.len(), std.Default.default())
+    stats.ranges = Vec.filled(plan.ranges.len(), std.Default.default())
+    stats.scopes = Vec.filled(plan.scopes.len(), std.Default.default())
     let rows: Vec<Bits> = []
     for i in 0..inv.entries.len() {
         let seg = member(maps, i)?
         let mask = mask_for(maps, i)
+        // A zero size means no condition yet. An empty result still
+        // has one bit for each row in the segment.
         let keep = bits(0)
-        if plan.range is .Some(r) { keep = range_rows(seg, mask, r, mut numeric)? }
-        if plan.key.len() > 0 {
-            let exact = filter_rows(seg, plan.key)?
-            if plan.range is .None {
-                keep = move exact
-                apply_mask(mut keep, mask)
-            } else {
-                intersect_rows(mut keep, exact)
-            }
+        if plan.exact.len() > 0 {
+            keep = exact_rows(seg, mask, plan.exact.view_of(), mut stats.exact)?
+        }
+        // Each range and scope reports its own live count, even if
+        // another condition has already ruled out this segment.
+        for j in 0..plan.ranges.len() {
+            let found = range_rows(seg, mask, plan.ranges[j], mut stats.ranges[j])?
+            if keep.size == 0 { keep = move found }
+            else { intersect_rows(mut keep, found) }
         }
         for j in 0..plan.scopes.len() {
             let start = std.perf.now_ns()
-            let parents = scope_rows(seg, mask, plan.scopes[j], mut scopes[j])?
-            scopes[j].ns += std.perf.now_ns() - start
+            let parents = scope_rows(seg, mask, plan.scopes[j], mut stats.scopes[j])?
+            stats.scopes[j].ns += std.perf.now_ns() - start
             if keep.size == 0 { keep = move parents }
             else { intersect_rows(mut keep, parents) }
         }
@@ -359,12 +385,11 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         if plan.text is .Some(t) {
             keep = candidate_rows(mut work, t, seg, mask, keep, plan.window)?
         } else if plan.window is .Some(q) {
-            filter_cap(mut keep, seg, q, mut numeric)?
+            filter_cap(mut keep, seg, q, mut stats.geometry_decodes)?
         }
         rows.push(move keep)
     }
     if work.excess_rows { fail reject("text_candidates") }
-    let text: Option<TextStats> = .None
     if plan.text is .Some(t) {
         let selected = std.perf.now_ns()
         work.stats.selection_ns = selected - started
@@ -373,7 +398,7 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
             verify_strings(mut work.stats, t, member(maps, i)?, mut rows[i])?
         }
         work.stats.verification_ns = std.perf.now_ns() - selected
-        text = .Some(move work.stats)
+        stats.text = .Some(move work.stats)
     }
     if compare {
         let fields = property_fields(inv.numeric, inv.groups)?
@@ -381,9 +406,37 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
             check_membership(plan, member(maps, i)?, mask_for(maps, i), rows[i], fields, inv.groups)?
         }
     }
-    let range: Option<RangeStats> = if plan.range is .Some(_) { .Some(numeric) } else { .None }
-    Selection { rows: move rows, text: move text, range, scopes: move scopes,
-        geometry_decodes: numeric.geometry_decodes }
+    if !plan.exact_list { stats.exact.clear() }
+    Selection { rows: move rows, stats: move stats }
+}
+
+priv fn write_selection_stats(mut out: std.bytes.Bytes, stats: SelectionStats, prefix: str) {
+    if stats.text is .Some(t) {
+        out.push_str(",\"${prefix}text\":")
+        out.push_str(std.json.encode(t))
+    }
+    if stats.exact.len() != 0 {
+        out.push_str(",\"${prefix}exact\":")
+        out.push_str(std.json.encode(stats.exact))
+    }
+    if stats.single_range {
+        // The original range response includes the cap work.
+        let r = stats.ranges[0]
+        out.push_str(",\"${prefix}range\":{\"values\":${r.values},\"postings\":${r.postings}")
+        out.push_str(",\"live_rows\":${r.live_rows},\"geometry_decodes\":${stats.geometry_decodes}")
+        out.push_str(",\"ns\":${r.ns}}")
+    } else if stats.ranges.len() != 0 {
+        out.push_str(",\"${prefix}ranges\":")
+        out.push_str(std.json.encode(stats.ranges))
+    }
+    if stats.scopes.len() != 0 {
+        out.push_str(",\"${prefix}exists\":")
+        out.push_str(std.json.encode(stats.scopes))
+    }
+    if prefix == "" && !stats.single_range && stats.text is .None {
+        out.push_str(",\"geometry_decodes\":")
+        out.push_u64(stats.geometry_decodes)
+    }
 }
 
 priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection, limit: u64)
@@ -394,22 +447,7 @@ priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection
     let total: u64 = 0
     for rows in selected.rows { total += count_rows(rows) }
     out.push_str("{\"generation\":$generation,\"total\":$total")
-    if selected.text is .Some(t) {
-        out.push_str(",\"text\":")
-        out.push_str(std.json.encode(t))
-    }
-    if selected.range is .Some(r) {
-        out.push_str(",\"range\":")
-        out.push_str(std.json.encode(r))
-    }
-    if selected.scopes.len() != 0 {
-        out.push_str(",\"exists\":")
-        out.push_str(std.json.encode(selected.scopes))
-        if selected.range is .None && selected.text is .None {
-            out.push_str(",\"geometry_decodes\":")
-            out.push_u64(selected.geometry_decodes)
-        }
-    }
+    write_selection_stats(mut out, selected.stats, "")
     out.push_str(",\"matches\":[")
     let count: u64 = 0
     for i in 0..selected.rows.len() {

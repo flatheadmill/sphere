@@ -103,7 +103,6 @@ priv struct RangeStats {
     values: u64
     postings: u64
     live_rows: u64
-    geometry_decodes: u64
     ns: u64
 }
 
@@ -163,7 +162,7 @@ priv fn range_rows(seg: Segment, mask: [u8], plan: Interval, mut stats: RangeSta
     move rows
 }
 
-priv fn filter_cap(mut rows: Bits, seg: Segment, q: Cap, mut stats: RangeStats)
+priv fn filter_cap(mut rows: Bits, seg: Segment, q: Cap, mut decodes: u64)
     fails { Rejection } {
     let spatial = bits(0)
     let g = empty_geometry()
@@ -175,7 +174,7 @@ priv fn filter_cap(mut rows: Bits, seg: Segment, q: Cap, mut stats: RangeStats)
         while pending != 0 {
             let row = i * 64 + pending.trailing_zeros()
             pending = pending & (pending - 1)
-            stats.geometry_decodes += 1
+            decodes += 1
             decode_geometry(mut g, item(seg.geometry, row)?, false)?
             if matches(q, g) { mark(mut rows, row)? }
         }
