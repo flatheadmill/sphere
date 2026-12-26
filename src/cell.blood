@@ -55,6 +55,19 @@ priv struct Posting {
     row: u32
 }
 
+// A cap about the first vertex is convex in the admitted domain.
+// Its chord radius bounds the edges and the bounded side of each shell.
+priv fn reach(g: Geometry) -> f64 {
+    if g.kind == POINT { return 0.0 }
+    let first = g.vertices[0].p
+    let far: f64 = 0.0
+    for v in g.vertices {
+        let d = sub(v.p, first)
+        far = far.max(dot(d, d))
+    }
+    far.sqrt() + PAD
+}
+
 priv fn post_geometry(mut cells: Vec<Posting>, g: Geometry, row: u32, scheme: u64) {
     let first = g.vertices[0].p
     let f = face(first)
@@ -76,14 +89,7 @@ priv fn post_geometry(mut cells: Vec<Posting>, g: Geometry, row: u32, scheme: u6
         }
         level = diff.leading_zeros() - 34
     } else if g.kind != POINT {
-        // The cap about first is convex in the admitted domain. Its
-        // radius bounds every edge and the bounded side of each shell.
-        let far: f64 = 0.0
-        for v in g.vertices {
-            let d = sub(v.p, first)
-            far = far.max(dot(d, d))
-        }
-        let extent = far.sqrt() + PAD
+        let extent = reach(g)
         let allowance = 2.0 / 1073741824.0
         while level > 0 && allowance < extent {
             level -= 1

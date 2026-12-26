@@ -83,8 +83,12 @@ priv fn matches(q: Cap, g: Geometry) -> bool {
     if center.z < 0.24 { return false }
     let points: Vec<V> = Vec.with_capacity(g.vertices.len())
     for v in g.vertices { points.push(chart(f, v.p)) }
+    in_area(points, g.rings, center)
+}
+
+priv fn in_area(points: Vec<V>, rings: Vec<Ring>, center: V) -> bool {
     let inside = false
-    for r in g.rings {
+    for r in rings {
         if r.shell && inside { return true }
         let side_of_ring = locate(points, r, center)
         if side_of_ring == 0 { return true }

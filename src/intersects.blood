@@ -1,0 +1,119 @@
+namespace sphere
+
+priv struct Shape {
+    geometry: Geometry
+    axis: u8
+    extent: f64
+    points: Vec<V>
+    ends: Vec<u64>
+}
+
+priv fn shape() -> Shape {
+    Shape { geometry: empty_geometry(), axis: 0, extent: 0.0, points: [], ends: [] }
+}
+
+priv fn prepare(mut s: Shape) {
+    s.axis = face(s.geometry.vertices[0].p)
+    s.extent = reach(s.geometry)
+    s.points.clear()
+    s.ends.clear()
+    if s.geometry.kind == LINE {
+        for i in 1..s.geometry.vertices.len() { s.ends.push(i) }
+    } else if s.geometry.kind == AREA {
+        for v in s.geometry.vertices { s.points.push(chart(s.axis, v.p)) }
+        for r in s.geometry.rings {
+            for i in r.start..r.end { s.ends.push(following(r, i)) }
+        }
+    }
+}
+
+priv fn same_point(a: V, b: V) -> bool {
+    if equal(a, b) { return true }
+    let f = face(a)
+    let x = chart(f, a)
+    let y = chart(f, b)
+    y.z > 0.0 && dx(x, y) == 0.0 && dy(x, y) == 0.0
+}
+
+// Admission puts the whole arc in its owner's chart. The other
+// feature may be behind that chart, even when the determinant is zero.
+priv fn on_arc(f: u8, a: V, b: V, p: V) -> bool {
+    let q = chart(f, p)
+    q.z > 0.0 && between(chart(f, a), chart(f, b), q)
+}
+
+priv fn arcs_meet(f: u8, a: V, b: V, g: u8, c: V, d: V) -> bool {
+    if equal(a, c) || equal(a, d) || equal(b, c) || equal(b, d) { return true }
+    let u = side(a, b, c)
+    let v = side(a, b, d)
+    if u != 0.0 && v != 0.0 && (u > 0.0) == (v > 0.0) { return false }
+    let s = side(c, d, a)
+    let t = side(c, d, b)
+    if u == 0.0 || v == 0.0 || s == 0.0 || t == 0.0 {
+        return (u == 0.0 && on_arc(f, a, b, c)) || (v == 0.0 && on_arc(f, a, b, d)) ||
+            (s == 0.0 && on_arc(g, c, d, a)) || (t == 0.0 && on_arc(g, c, d, b))
+    }
+    // Each arc straddles the other's great circle. They must also
+    // choose the same one of the two antipodal intersections.
+    (s > 0.0) != (t > 0.0) && (s > 0.0) != (u > 0.0)
+}
+
+priv fn contains_point(s: Shape, p: V) -> bool {
+    if s.geometry.kind == POINT { return same_point(s.geometry.vertices[0].p, p) }
+    if s.geometry.kind == AREA {
+        return in_area(s.points, s.geometry.rings, chart(s.axis, p))
+    }
+    for i in 1..s.geometry.vertices.len() {
+        let a = s.geometry.vertices[i - 1].p
+        let b = s.geometry.vertices[i].p
+        if equal(a, p) || equal(b, p) || (side(a, b, p) == 0.0 && on_arc(s.axis, a, b, p)) {
+            return true
+        }
+    }
+    false
+}
+
+// If the boundaries missed, one sample per connected component
+// decides containment. A member in another member's hole is separate.
+priv fn contains_sample(area: Shape, other: Geometry) -> bool {
+    if area.geometry.kind != AREA { return false }
+    if other.kind == LINE { return contains_point(area, other.vertices[0].p) }
+    for r in other.rings {
+        if r.shell && contains_point(area, other.vertices[r.start].p) { return true }
+    }
+    false
+}
+
+priv fn intersects(a: Shape, b: Shape, mut edge_pairs: u64) -> bool {
+    if a.geometry.kind == POINT { return contains_point(b, a.geometry.vertices[0].p) }
+    if b.geometry.kind == POINT { return contains_point(a, b.geometry.vertices[0].p) }
+    for i in 0..a.ends.len() {
+        let u = a.geometry.vertices[i].p
+        let v = a.geometry.vertices[a.ends[i]].p
+        for j in 0..b.ends.len() {
+            edge_pairs += 1
+            if arcs_meet(a.axis, u, v, b.axis, b.geometry.vertices[j].p,
+                b.geometry.vertices[b.ends[j]].p) { return true }
+        }
+    }
+    contains_sample(a, b.geometry) || contains_sample(b, a.geometry)
+}
+
+test "straddling both great circles does not select the same crossing" {
+    let a = position(-1.0, 0.0)?.p
+    let b = position(1.0, 0.0)?.p
+    let c = position(180.0, -1.0)?.p
+    let d = position(180.0, 1.0)?.p
+    assert !arcs_meet(face(a), a, b, face(c), c, d)
+    assert arcs_meet(face(a), a, b, 0, position(0.0, -1.0)?.p, position(0.0, 1.0)?.p)
+}
+
+test "collinear endpoints use the chart of the owning geometry" {
+    let a = position(-59.0, 0.0)?.p
+    let b = position(59.0, 0.0)?.p
+    assert chart(face(a), b).z < 0.0
+    assert on_arc(0, a, b, position(50.0, 0.0)?.p)
+    assert !on_arc(0, a, b, position(180.0, 0.0)?.p)
+    assert same_point(a, scale(a, 2.0))
+    assert !same_point(a, scale(a, -1.0))
+}
