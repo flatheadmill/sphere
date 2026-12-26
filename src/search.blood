@@ -186,12 +186,11 @@ priv fn filter_rows(seg: Segment, key: [u8]) -> Bits fails { Rejection } {
     keep
 }
 
-priv fn verify(seg: Segment, q: Cap, key: [u8], spatial: Bits, keep: Bits, hits: Bits, mask: [u8])
-    fails { Rejection } {
+priv fn verify(seg: Segment, q: Cap, key: [u8], spatial: Bits, keep: Bits, hits: Bits,
+    mask: [u8], fields: NumericFields) fails { Rejection } {
     let doc = std.json.Doc.new()
     let g = empty_geometry()
     let keys: Vec<Vec<u8>> = []
-    let fields = segment_fields(seg)?
     for row in 0..seg.rows {
         decode_geometry(mut g, item(seg.geometry, row)?, false)?
         let direct = matches(q, g)
@@ -277,8 +276,8 @@ priv fn parse_query(request: std.json.DocNode, numbers: NumericFields)
     Request { q, key: move key, limit }
 }
 
-priv fn search(seg: Segment, spec: Request, compare: bool, mask: [u8], segment: u64, limit: u64)
-    -> Found fails { Rejection } {
+priv fn search(seg: Segment, spec: Request, compare: bool, fields: NumericFields, mask: [u8],
+    segment: u64, limit: u64) -> Found fails { Rejection } {
     let started = std.perf.now_ns()
     let q = spec.q
     let key = spec.key.view_of()
@@ -312,7 +311,7 @@ priv fn search(seg: Segment, spec: Request, compare: bool, mask: [u8], segment: 
         }
     }
     let elapsed = std.perf.now_ns() - started
-    if compare { verify(seg, q, key, spatial, keep, hits, mask)? }
+    if compare { verify(seg, q, key, spatial, keep, hits, mask, fields)? }
     let stats = Stats {
         segment, total, candidates: count, live_candidates: live,
         refined: tested, vertices: positions, ns: elapsed
@@ -320,10 +319,10 @@ priv fn search(seg: Segment, spec: Request, compare: bool, mask: [u8], segment: 
     Found { stats, rows: move rows }
 }
 
-priv fn query(seg: Segment, request: std.json.DocNode, compare: bool)
+priv fn query(seg: Segment, request: std.json.DocNode, compare: bool, fields: NumericFields)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
-    let spec = parse_query(request, segment_fields(seg)?)?
-    let found = search(seg, spec, compare, "", 0, spec.limit)?
+    let spec = parse_query(request, fields)?
+    let found = search(seg, spec, compare, fields, "", 0, spec.limit)?
     let total = found.stats.total
     let count = found.stats.candidates
     let tested = found.stats.refined
@@ -341,15 +340,17 @@ priv fn query(seg: Segment, request: std.json.DocNode, compare: bool)
 
 priv fn queries(seg: Segment, compare: bool)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+    let c = segment_config(seg)?
+    let fields = numeric_fields(c.numeric)?
     let bytes = std.sys.Stdio.read_all_bytes(16777216)?
     let doc = std.json.Doc.new()
     parse(mut doc, bytes)?
     let root = doc.root()
     if root.is_array() {
         let it = root.elems()
-        while it.next(root) is .Some(request) { query(seg, request, compare)? }
+        while it.next(root) is .Some(request) { query(seg, request, compare, fields)? }
     } else {
-        query(seg, root, compare)?
+        query(seg, root, compare, fields)?
     }
 }
 

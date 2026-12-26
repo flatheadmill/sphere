@@ -80,7 +80,8 @@ with tempfile.TemporaryDirectory() as tmp:
         call("init", root / "bad", settings, error=error)
 
     for i, decl in enumerate([dict(numeric=numbers), config]):
-        assert load(f"routing{i}", [mixed, {"a": 50}], decl) == 0
+        rows = [mixed, {"a": 50}, {"nested": {"x": 99}}]
+        assert load(f"routing{i}", rows, decl) == 0
         assert (directory / "CURRENT").read_bytes()[:8] == b"SPHINV04"
         file = segment()
         assert file.read_bytes()[:8] == b"SPHERE04"
@@ -91,6 +92,8 @@ with tempfile.TemporaryDirectory() as tmp:
         for cmd in ["query", "verify"]:
             assert [ordinals(r) for r in db(cmd, req=queries)] == expected
             assert [r["ordinals"] for r in call(cmd, file, req=queries)] == expected
+            ends = [interval(["a.b"], gte=77), interval(["a.b"], lte=77)]
+            assert [ordinals(r) for r in db(cmd, req=ends)] == [[1], [1]]
 
     assert load("failure", ['{"a":0e1000000001}', '{"a":1e-1000000001}',
                             '{"a":[5,1e1000000001]}', '{"a":17,"other":0e1000000001}']) == 3

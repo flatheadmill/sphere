@@ -272,12 +272,11 @@ priv fn verify_strings(mut stats: TextStats, plan: TextPlan, seg: Segment, mut r
 
 // The verify command reads the properties and geometry directly.
 // It does not use either term table to decide which rows to check.
-priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits)
+priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits, fields: NumericFields)
     fails { Rejection } {
     let doc = std.json.Doc.new()
     let g = empty_geometry()
     let keys: Vec<Vec<u8>> = []
-    let fields = segment_fields(seg)?
     let stats: TextStats = std.Default.default()
     for row in 0..seg.rows {
         if masked(mask, row) {
@@ -357,8 +356,9 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         text = .Some(move work.stats)
     }
     if compare {
+        let fields = numeric_fields(inv.numeric)?
         for i in 0..rows.len() {
-            check_membership(plan, member(maps, i)?, mask_for(maps, i), rows[i])?
+            check_membership(plan, member(maps, i)?, mask_for(maps, i), rows[i], fields)?
         }
     }
     let range: Option<RangeStats> = if plan.range is .Some(_) { .Some(numeric) } else { .None }

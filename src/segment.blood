@@ -215,6 +215,30 @@ test "open checks the directory before exposing records" {
     }
 }
 
+// A standalone segment has no inventory to check its declaration.
+priv fn segment_config(seg: Segment) -> DirectoryConfig fails { Rejection } {
+    if seg.version == 1 {
+        return DirectoryConfig { text: .None, distance: .None, numeric: .None }
+    }
+    let c = read_declaration(seg.config)?
+    if seg.version != version(c.text, c.distance, c.numeric) { fail reject("segment_config") }
+    move c
+}
+
+test "a segment with numeric paths requires the corresponding format" {
+    let b = builder()
+    let config = r#"{"numeric":{"paths":[["n"]]}}"#
+    for v in [2u8, 3, 4] {
+        let buf = assemble(b, 0, 0, config, v)
+        let seg = open_segment(buf, false)?
+        let accepted = try {
+            let _ = segment_config(seg)?
+            true
+        } catch { Rejection { .. } => false }
+        assert accepted == (v == 4)
+    }
+}
+
 priv fn read_envelope(mut doc: std.json.Doc, env: [u8]) fails { Rejection } {
     if env.len < 2 || env[0] != '{' || env[env.len - 1] != '}' { fail reject("envelope") }
     parse(mut doc, env)?
@@ -235,8 +259,7 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
     let lexical: u64 = 0
     let postings: u64 = 0
     if !dump && seg.config.len > 0 {
-        let c = read_declaration(seg.config)?
-        if seg.version != version(c.text, c.distance, c.numeric) { fail reject("segment_config") }
+        let c = segment_config(seg)?
         fields = numeric_fields(c.numeric)?
         config = move c.text
         if config is .Some(_) { require_analyzer()? }

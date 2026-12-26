@@ -37,14 +37,6 @@ priv fn number_prefix(mut key: std.bytes.Bytes, field: u32) {
     key.push_u32_be(field)
 }
 
-// A standalone segment has no inventory to supply the field numbers.
-priv fn segment_fields(seg: Segment) -> NumericFields fails { Rejection } {
-    if seg.version != 4 { return numeric_fields(.None)? }
-    let c = read_declaration(seg.config)?
-    if c.numeric is .None { fail reject("segment_config") }
-    numeric_fields(c.numeric)?
-}
-
 priv struct Interval {
     start: std.bytes.Bytes
     end: std.bytes.Bytes

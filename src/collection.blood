@@ -47,7 +47,7 @@ priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.
         let seg = member(maps, i)?
         let key = inv.entries[i].file.key
         let limit = if total < spec.limit { spec.limit - total } else { 0u64 }
-        let found = search(seg, spec, compare, mask_for(maps, i), key, limit)?
+        let found = search(seg, spec, compare, fields, mask_for(maps, i), key, limit)?
         total += found.stats.total
         stats.push(found.stats)
         for row in found.rows {
