@@ -129,7 +129,8 @@ def roles(l, r, pairs):
             result = [m["ordinal"] for m in got["matches"]]
         assert got["total"] == len(expected) and result == expected[:limit], (got, expected)
         s = got["stats"]
-        assert s["eligible"] == s["ordered_skips"] + s["settled_skips"] + s["cache_hits"] + s["probe_decodes"]
+        skipped = s["ordered_skips"] + s["settled_skips"] + s["bounds_hits"]
+        assert s["eligible"] == skipped + s["cache_hits"] + s["probe_decodes"]
         assert s["cache_hits"] + s["probe_decodes"] == s["cap_rejects"] + s["box_rejects"] + s["comparisons"]
         assert s["candidates"] >= s["live_candidates"] >= s["eligible"] >= s["comparisons"]
 
@@ -193,6 +194,19 @@ with tempfile.TemporaryDirectory() as tmp:
     roles(a, None, [(x, y) for x in live for y in live if x < y])
     response, = queries([join(a, limit=1)])
     assert response["stats"]["live_candidates"] < response["stats"]["candidates"]
+
+    # The points share a cell and pass the padded chord test, but
+    # only the last probe meets the third driver. A saved box must
+    # be compared with the current driver, not the preceding one.
+    directory = Path(tmp) / "bounds"
+    features = [feature(point(x, 0), dict(group="a")) for x in (0, 0, 1e-13)]
+    features += [feature(point(0, 0), dict(group="b")) for _ in range(130)]
+    features.append(feature(point(1e-13, 0), dict(group="b")))
+    load(features, 150)
+    roles(a, b, [(i, j) for i in (1, 2) for j in range(4, 134)] + [(3, 134)])
+    response, = queries([join(a, b)])
+    assert response["stats"]["bounds_hits"] > 0
+    assert response["stats"]["probe_decodes"] == 131
 
     # A line spanning 59 degrees needs the full chord at its far end.
     # Give the traversal enough postings to subdivide the face.

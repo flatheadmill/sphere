@@ -83,6 +83,7 @@ priv struct JoinStats {
     ordered_skips: u64
     settled_skips: u64
     cache_hits: u64
+    bounds_hits: u64
     driver_decodes: u64
     probe_decodes: u64
     distinct_probes: u64
@@ -180,30 +181,48 @@ priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape) -> bool {
 // geometries share one scratch slot rather than enlarging every slot.
 priv const SLOTS: u64 = 257
 
+// A box can outlive a decoded shape. Keeping the smaller value lets
+// repeated probes reject distant features without decoding them again.
+@derive(Copy, Default)
+priv struct SavedBox {
+    ordinal: u64
+    axis: u8
+    bounds: ChartBox
+}
+
 priv struct ProbeCache {
+    boxes: Vec<SavedBox>
     keys: Vec<u64>
     shapes: Vec<Shape>
 }
 
-priv fn probe_cache() -> ProbeCache {
+priv fn probe_cache(count: u64) -> ProbeCache {
     let shapes: Vec<Shape> = []
     for i in 0..(SLOTS + 1) { shapes.push(shape()) }
-    ProbeCache { keys: Vec.filled(SLOTS + 1, 0), shapes: move shapes }
+    ProbeCache {
+        boxes: Vec.filled(if count < 65536 { count } else { 65536u64 }, std.Default.default()),
+        keys: Vec.filled(SLOTS + 1, 0), shapes: move shapes
+    }
 }
 
-priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSegment, at: u64, row: u64)
-    -> u64 fails { Rejection } {
-    let ordinal = word(part.seg.ordinals, row * 8)
-    if ordinal == 0 { fail reject("ordinal") }
-    // Sparse lists already give the probes consecutive positions.
-    // A small target set can occupy distinct slots even across segments.
-    let index = if part.sparse.len() > 0 { part.cache_base + at } else { ordinal }
+// Number eligible postings consecutively across segments. The compact
+// list gives the rank directly. For dense lists count the preceding
+// set bits in this word and add the count before the word.
+priv fn probe_index(part: JoinSegment, at: u64) -> u64 {
+    if part.sparse.len() > 0 { return part.cache_base + at }
+    let w = part.postings[at / 64]
+    let prior = (1u64 << (at % 64)) - 1
+    part.cache_base + w.before.to_u64() + (w.bits & prior).popcount()
+}
+
+priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment,
+    index: u64, ordinal: u64, row: u64) -> u64 fails { Rejection } {
     let slot = index % SLOTS
     if cache.keys[slot] == ordinal {
         stats.cache_hits += 1
         return slot
     }
-    let data = item(part.seg.geometry, row)?
+    let data = item(seg.geometry, row)?
     if data.len < 10 { fail reject("short_geometry") }
     if std.bytes.load_u32_le(data, 2) > 1024 {
         slot = SLOTS
@@ -218,6 +237,24 @@ priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSegm
     stats.probe_decodes += 1
     stats.vertices += cache.shapes[slot].geometry.vertices.len()
     slot
+}
+
+priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSegment,
+    a: Shape, at: u64, row: u64) -> bool fails { Rejection } {
+    let ordinal = word(part.seg.ordinals, row * 8)
+    if ordinal == 0 { fail reject("ordinal") }
+    let index = probe_index(part, at)
+    let pos = index % cache.boxes.len()
+    let saved = cache.boxes[pos]
+    if saved.ordinal == ordinal && a.axis == saved.axis && disjoint(a.bounds, saved.bounds) {
+        stats.bounds_hits += 1
+        return false
+    }
+    let slot = lookup_probe(mut cache, mut stats, part.seg, index, ordinal, row)?
+    cache.boxes[pos] = SavedBox {
+        ordinal, axis: cache.shapes[slot].axis, bounds: cache.shapes[slot].bounds
+    }
+    compare_shapes(mut stats, a, cache.shapes[slot])
 }
 
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
@@ -257,8 +294,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                     mark(mut result.seen[j], row)?
                     result.stats.distinct_probes += 1
                 }
-                let slot = lookup_probe(mut cache, mut result.stats, parts[j], at, row)?
-                if compare_shapes(mut result.stats, a, cache.shapes[slot]) {
+                if compare_probe(mut cache, mut result.stats, parts[j], a, at, row)? {
                     record_hit(mut result, plan, driver, probe)?
                     if !plan.pairs && !plan.self_join && plan.return_driver { return }
                 }
@@ -269,7 +305,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
 
 priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { Rejection } {
     let a = shape()
-    let cache = probe_cache()
+    let cache = probe_cache(result.stats.probe_rows)
     let ranges: CellRanges = std.Default.default()
     for i in 0..parts.len {
         for k in 0..parts[i].drivers.words.len() {
@@ -345,7 +381,7 @@ priv fn eligible_postings(seg: Segment, probes: Bits, count: u64, mut sparse: st
     let copy = 12 * count < 16 * n
     if copy { sparse.reserve(12 * count) }
     let words: Vec<PostingWord> = []
-    if !copy { words = Vec.filled(n, PostingWord { bits: 0, next: 0 }) }
+    if !copy { words = Vec.filled(n, PostingWord { bits: 0, next: 0, before: 0 }) }
     for i in 0..seg.rows {
         let row = std.bytes.load_u32_le(seg.cells, i * 12 + 8).to_u64()
         if row >= seg.rows { fail reject("posting_row") }
@@ -355,10 +391,13 @@ priv fn eligible_postings(seg: Segment, probes: Bits, count: u64, mut sparse: st
         }
     }
     let next = seg.rows
+    let before = count
     let i = words.len()
     while i > 0 {
         i -= 1
-        words[i].next = next
+        before -= words[i].bits.popcount()
+        words[i].before = before.to_u32()
+        words[i].next = next.to_u32()
         if words[i].bits != 0 { next = 64 * i + words[i].bits.trailing_zeros() }
     }
     move words
@@ -391,12 +430,14 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
     // A missing side or a solitary self join cannot form a pair.
     let drivers_needed: u64 = if plan.self_join { 2 } else { 1 }
     if result.stats.driver_rows >= drivers_needed && result.stats.probe_rows > 0 {
+        let base: u64 = 0
         for i in 0..parts.len() {
             let count = parts[i].probe_count
             if count == 0 { continue }
             let sparse = std.bytes.Bytes.new()
             let words = eligible_postings(parts[i].seg, parts[i].probes, count, mut sparse)?
-            parts[i].cache_base = result.stats.copied_postings
+            parts[i].cache_base = base
+            base += count
             result.stats.scanned_postings += parts[i].seg.rows
             result.stats.copied_postings += sparse.len() / 12
             parts[i].sparse = move sparse
