@@ -69,6 +69,12 @@ priv struct PostingWord {
 }
 
 @derive(Copy)
+priv struct CellIndex {
+    cells: [u8]
+    scheme: u64
+}
+
+@derive(Copy)
 priv struct Probe {
     center: V
     chord: f64
@@ -94,7 +100,7 @@ priv struct CellRanges {
 
 // Each nonempty range is emitted once. The split excludes the parent
 // postings from all four child ranges.
-priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges: CellRanges) {
+priv fn visit(seg: CellIndex, q: Probe, c: Cell, start: u64, end: u64, mut ranges: CellRanges) {
     if !occupied(q, start, end) {
         ranges.pruned += end - start
         return
@@ -131,7 +137,7 @@ priv fn visit(seg: Segment, q: Probe, c: Cell, start: u64, end: u64, mut ranges:
     visit(seg, q, child(c, 3), last, end, mut ranges)
 }
 
-priv fn cell_ranges(seg: Segment, q: Probe, mut ranges: CellRanges) fails { Rejection } {
+priv fn cell_ranges(seg: CellIndex, q: Probe, mut ranges: CellRanges) fails { Rejection } {
     if seg.scheme == 0 { fail reject("no_spatial_index") }
     ranges.spans.clear()
     ranges.pruned = 0
@@ -153,7 +159,8 @@ priv fn cell_ranges(seg: Segment, q: Probe, mut ranges: CellRanges) fails { Reje
 
 priv fn candidates(seg: Segment, q: Cap) -> Bits fails { Rejection } {
     let ranges: CellRanges = std.Default.default()
-    cell_ranges(seg, Probe { center: q.center, chord: q.chord, postings: [] }, mut ranges)?
+    let index = CellIndex { cells: seg.cells, scheme: seg.scheme }
+    cell_ranges(index, Probe { center: q.center, chord: q.chord, postings: [] }, mut ranges)?
     let found = bits(seg.rows)
     for r in ranges.spans {
         for i in r.start..r.end {

@@ -65,12 +65,14 @@ priv struct JoinSegment {
     probes: Bits
     probe_count: u64
     postings: Vec<PostingWord>
+    sparse: std.bytes.Bytes
 }
 
 @derive(Default, std.Json)
 priv struct JoinStats {
     driver_rows: u64
     probe_rows: u64
+    copied_postings: u64
     ranges: u64
     pruned_postings: u64
     candidates: u64
@@ -216,13 +218,15 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
         let cap = Probe {
             center: a.geometry.vertices[0].p, chord: a.extent, postings: parts[j].postings.view_of()
         }
-        cell_ranges(parts[j].seg, cap, mut ranges)?
+        let cells = if parts[j].sparse.len() != 0 { parts[j].sparse.view_of() }
+            else { parts[j].seg.cells }
+        cell_ranges(CellIndex { cells, scheme: ANCHOR }, cap, mut ranges)?
         result.stats.ranges += ranges.spans.len()
         result.stats.pruned_postings += ranges.pruned
         // Anchor postings occur once per row and the ranges are disjoint.
         for r in ranges.spans {
             for at in r.start..r.end {
-                let row = std.bytes.load_u32_le(parts[j].seg.cells, at * 12 + 8).to_u64()
+                let row = std.bytes.load_u32_le(cells, at * 12 + 8).to_u64()
                 if row >= parts[j].seg.rows { fail reject("posting_row") }
                 result.stats.candidates += 1
                 if masked(parts[j].mask, row) { continue }
@@ -324,13 +328,22 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
 
 // Remember the first eligible posting beyond each word. A probe can
 // then test any cell range with one word and no per-row offset table.
-priv fn eligible_postings(seg: Segment, probes: Bits) -> Vec<PostingWord> fails { Rejection } {
-    let words: Vec<PostingWord> = Vec.filled((seg.rows + 63) / 64, PostingWord { bits: 0, next: 0 })
+priv fn eligible_postings(seg: Segment, probes: Bits, count: u64, mut sparse: std.bytes.Bytes)
+    -> Vec<PostingWord> fails { Rejection } {
+    if count == 0 { return [] }
+    let n = (seg.rows + 63) / 64
+    // Keep the smaller representation. Copying a few postings can
+    // avoid repeated binary searches over a large mapped column.
+    let copy = 12 * count < 16 * n
+    if copy { sparse.reserve(12 * count) }
+    let words: Vec<PostingWord> = []
+    if !copy { words = Vec.filled(n, PostingWord { bits: 0, next: 0 }) }
     for i in 0..seg.rows {
         let row = std.bytes.load_u32_le(seg.cells, i * 12 + 8).to_u64()
         if row >= seg.rows { fail reject("posting_row") }
         if has(probes, row) {
-            words[i / 64].bits = words[i / 64].bits | (1u64 << (i % 64))
+            if copy { sparse.push_bytes(seg.cells[i * 12..i * 12 + 12]) }
+            else { words[i / 64].bits = words[i / 64].bits | (1u64 << (i % 64)) }
         }
     }
     let next = seg.rows
@@ -362,9 +375,12 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
         result.stats.probe_rows += probe_count
         if !plan.pairs { result.rows.push(bits(seg.rows)) }
         result.seen.push(bits(seg.rows))
-        let postings: Vec<PostingWord> = if probe_count == 0 { [] } else { eligible_postings(seg, right)? }
+        let sparse = std.bytes.Bytes.new()
+        let postings = eligible_postings(seg, right, probe_count, mut sparse)?
+        result.stats.copied_postings += sparse.len() / 12
         parts.push(JoinSegment {
-            seg: move seg, mask, drivers: move left, probes: move right, probe_count, postings: move postings
+            seg: move seg, mask, drivers: move left, probes: move right, probe_count,
+            postings: move postings, sparse: move sparse
         })
     }
     drive(parts.view_of(), plan, mut result)?
