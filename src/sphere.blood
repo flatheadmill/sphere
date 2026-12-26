@@ -80,8 +80,8 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
     defer std.ReadMap.close(move map)?
     if args[0] == "ingest" && args.len() >= 3 && args.len() <= 5 {
-        let mode = if args.len() == 3 || args[3] == "plain" { PLAIN }
-            else if args[3] == "e7" { E7 }
+        let mode = if args.len() == 3 || args[3] == "e7" { E7 }
+            else if args[3] == "plain" { PLAIN }
             else if args[3] == "xyz" { XYZ }
             else { fail reject("codec") }
         if args[2] == "" || args[1] == args[2] { fail reject("output_path") }
