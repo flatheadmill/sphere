@@ -1,0 +1,67 @@
+namespace sphere
+
+priv struct Rejection {
+    reason: str
+}
+
+priv fn reject(move reason: str) -> Rejection {
+    Rejection { reason: move reason }
+}
+
+priv fn parse(mut doc: std.json.Doc, text: [u8]) fails { Rejection } {
+    let options = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+    doc.parse_bytes_into_with(text, options) catch {
+        std.json.Bad { .. } => fail reject("invalid_json")
+    }
+}
+
+priv fn record(mut doc: std.json.Doc, bytes: [u8]) fails { Rejection } {
+    if bytes.len == 0 || bytes[0] != 30 { fail reject("missing_separator") }
+    if bytes.len < 2 || bytes[bytes.len - 1] != 10 { fail reject("missing_lf") }
+    parse(mut doc, bytes[1..bytes.len])?
+}
+
+priv fn scan(data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let doc = std.json.Doc.new()
+    let row: u64 = 0
+    let errors: u64 = 0
+    let at: u64 = 0
+    while at < data.len {
+        row += 1
+        let end = std.bytes.find_byte(data, at + 1, data.len, 30)
+        record(mut doc, data[at..end]) catch {
+            Rejection { reason } => {
+                errors += 1
+                std.sys.Stdio.write_err_bytes("{\"ordinal\":$row,\"reason\":\"$reason\"}\n")?
+            }
+        }
+        at = end
+    }
+    std.sys.Stdio.write_out("{\"records\":$row,\"rejected\":$errors}\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 || args[0] != "check" {
+            std.sys.Stdio.eprintln("usage: sphere check INPUT")
+            return 2
+        }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
+        defer std.ReadMap.close(move map)?
+        scan(map.view_of())?
+        0
+    }
+}
+
+test "a record has one separator and one complete JSON text" {
+    let doc = std.json.Doc.new()
+    record(mut doc, "\x1e{\n}\n")?
+    assert doc.root().is_object()
+    for bad in ["{}\n", "\x1e{}", "\x1e{} {}\n", "\x1e\n", "\x1e\"\\ud800\"\n"] {
+        assert try {
+            record(mut doc, bad)?
+            false
+        } catch { Rejection { .. } => true }
+    }
+}
