@@ -70,11 +70,14 @@ priv fn visit(seg: Segment, q: Cap, c: Cell, start: u64, end: u64, mut found: Bi
     // that slope is less than twice the width. An anchor can reach a
     // further two widths. Descendants have no greater allowance.
     let bound = q.chord + PAD + c.width * (if seg.scheme == ANCHOR { 4.0 } else { 2.0 })
-    if bound < 2.0 {
-        let delta = sub(q.center, direction(c.id >> 61, c.s, c.t))
-        if dot(delta, delta) > bound * bound { return }
-    }
-    if c.step == 1 || end - start <= 4 || q.radians == PI {
+    let delta = sub(q.center, direction(c.id >> 61, c.s, c.t))
+    let d2 = dot(delta, delta)
+    if bound < 2.0 && d2 > bound * bound { return }
+    // If the whole cell lies in the cap there is nothing to prune
+    // below it. Copy candidates only. Every survivor is still refined.
+    let inner = q.chord - 2.0 * c.width - PAD
+    if c.step == 1 || end - start <= 4 || q.radians == PI ||
+        (inner > 0.0 && d2 <= inner * inner) {
         rows_in(seg.cells, start, end, mut found)?
         return
     }
