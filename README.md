@@ -3,9 +3,9 @@
 Sphere indexes GeoJSON Text Sequences in immutable geographic segments.
 Its coordinates describe a unit sphere. A search intersects a closed spherical
 cap with the indexed features and can require equality at a property path.
-A directory can index words and numeric ranges on selected paths. A join finds
-features in the same directory that intersect or lie within a given
-distance of each other.
+A directory can index words, numeric ranges and observations within a
+feature. A join finds features in the same directory that intersect or
+lie within a given distance of each other.
 
 ## Build
 
@@ -23,6 +23,7 @@ python3 tests/join.py ./sphere
 python3 tests/lexical.py ./sphere
 python3 tests/proximity.py ./sphere
 python3 tests/numeric.py ./sphere
+python3 tests/groups.py ./sphere
 python3 tests/recovery.py blood
 ```
 
@@ -90,7 +91,7 @@ another copy, even when the bytes are identical.
 
 Query, join and delete requests on standard input are limited to 16 MiB.
 A directory query returns `matches` in source order and the exact `total`.
-A cap query without text or a numeric range reports per-segment counts.
+A cap query without text, a numeric range or a group reports per-segment counts.
 The limit applies to the entire result. Each match gives its one-based
 input `ordinal`, a `segment` key, a zero-based local `row` and the feature's
 `id` if present. Ordinals continue across adds and
@@ -188,6 +189,90 @@ With a cap, `geometry_decodes` counts features examined for the cap.
 If the query also has text, that count appears under `text` instead.
 Use `verify` to compare selection with a scan of the stored features.
 
+### Repeated objects
+
+Suppose a feature records the following observations:
+
+```json
+{"history":[{"year":2020,"crop":"wheat"},{"year":2021,"crop":"corn"}]}
+```
+
+The feature mentions 2020 and corn, but it does not report corn in
+2020. To test several conditions on one object, declare the array as
+a group when creating the directory:
+
+```sh
+cat > groups.json <<'EOF'
+{
+  "groups": [
+    {"path":["history"], "children":[
+      {"name":"year", "kind":"number"},
+      {"name":"crop", "kind":"string"}
+    ]}
+  ]
+}
+EOF
+./sphere init fields groups.json
+./sphere db fields add input.geojsonseq import1
+```
+
+Use `exists` in a directory query or on either side of a join. Each
+item in the list tests one object. This query excludes the feature
+above:
+
+```sh
+./sphere db fields query <<'EOF'
+{
+  "exists": [
+    {"path":["history"], "all":[
+      {"child":"year", "gte":2020, "lt":2021},
+      {"child":"crop", "eq":"corn"}
+    ]}
+  ]
+}
+EOF
+```
+
+Separate items can match different objects. This request includes
+the feature:
+
+```json
+{"exists":[
+  {"path":["history"], "all":[{"child":"year","eq":2020}]},
+  {"path":["history"], "all":[{"child":"crop","eq":"corn"}]}
+]}
+```
+
+Every item must match. Use a nonempty `all` list, or `"any":true`
+instead of `all` to ask whether there is at least one object. An empty
+object counts. A missing array or an empty array supplies no objects.
+One or more matches select the feature once.
+
+Group paths start at `properties`. They pass through objects only.
+Do not declare a group at, below or above another group or a text or
+numeric path. Ordinary equality cannot address a group or its children.
+Child names are literal and unique within a group. Strings match
+exactly. Numbers use the same equality and interval rules as numeric
+paths. A child may be missing. A null, array or other value of the
+wrong type in a declared child rejects the feature. Omit an absent
+group rather than writing null. Undeclared children are retained but
+not indexed.
+
+The response gives one set of counts per item in `exists`, or in
+`left_exists` and `right_exists` for a join. The `lists` and `entries`
+counts include the lengths of posting lists found, even when the
+search skips over some entries. The `observations` count includes all
+matching objects and `parents` counts their distinct features before
+deletion. Only `live_rows` excludes deleted features. These counts
+precede the other conditions on the feature. The time `ns` includes
+selection and projection to features. For a cap without text or a
+numeric range the response reports `geometry_decodes` at the top level.
+
+Each group can have at most 4,294,967,295 observations and as many
+distinct terms per segment. An add can start a new batch before a
+feature would exceed the observation limit. A merge over either limit
+fails without replacing the old segments.
+
 ### Text membership
 
 To index words, give `init` a JSON file listing the property paths to
@@ -231,14 +316,14 @@ scalars, one for three to five, and two for six or more. Count insertions,
 deletions, substitutions and adjacent swaps by optimal string alignment.
 The length is that of the folded query word, not the stored word.
 
-Use `text` alone or with an exact condition, a numeric range or both.
+Use `text` alone or with exact conditions, a numeric range and groups.
 A directory query may also include a spherical cap.
 For each text condition, supply two positive limits:
 
 * `max_expansions` counts distinct matching dictionary words with a live
   posting on the path, across all segments and query words.
 * `max_candidates` counts live rows that pass the posting conjunction,
-  any exact condition, numeric range and cap test before checking strings.
+  any exact condition, numeric range, group tests and cap before checking strings.
   A join partner does not reduce this count.
 
 Exceeding either limit fails the request, even if the output limit is
@@ -306,7 +391,7 @@ the angle suggested by the input degrees.
 
 Supply an object or an array of objects. Each request needs `relation` and
 `left`. Each side accepts an exact property condition, text, a numeric
-range or a combination of these.
+range, group tests or a combination of these.
 A row never matches itself. Distinct rows may have the same `id`.
 
 * With both conditions, each pair has a `left` and a `right` match in the
