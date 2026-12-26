@@ -66,6 +66,7 @@ priv struct JoinSegment {
     probe_count: u64
     postings: Vec<PostingWord>
     sparse: std.bytes.Bytes
+    cache_base: u64
 }
 
 @derive(Default, std.Json)
@@ -184,16 +185,19 @@ priv fn probe_cache() -> ProbeCache {
     ProbeCache { keys: Vec.filled(SLOTS + 1, 0), shapes: move shapes }
 }
 
-priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment, row: u64)
+priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSegment, at: u64, row: u64)
     -> u64 fails { Rejection } {
-    let ordinal = word(seg.ordinals, row * 8)
+    let ordinal = word(part.seg.ordinals, row * 8)
     if ordinal == 0 { fail reject("ordinal") }
-    let slot = ordinal % SLOTS
+    // Sparse lists already give the probes consecutive positions.
+    // A small target set can occupy distinct slots even across segments.
+    let index = if part.sparse.len() > 0 { part.cache_base + at } else { ordinal }
+    let slot = index % SLOTS
     if cache.keys[slot] == ordinal {
         stats.cache_hits += 1
         return slot
     }
-    let data = item(seg.geometry, row)?
+    let data = item(part.seg.geometry, row)?
     if data.len < 10 { fail reject("short_geometry") }
     if std.bytes.load_u32_le(data, 2) > 1024 {
         slot = SLOTS
@@ -247,7 +251,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                     mark(mut result.seen[j], row)?
                     result.stats.distinct_probes += 1
                 }
-                let slot = lookup_probe(mut cache, mut result.stats, parts[j].seg, row)?
+                let slot = lookup_probe(mut cache, mut result.stats, parts[j], at, row)?
                 if compare_shapes(mut result.stats, a, cache.shapes[slot]) {
                     record_hit(mut result, plan, driver, probe)?
                     if !plan.pairs && !plan.self_join && plan.return_driver { return }
@@ -377,10 +381,11 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
         result.seen.push(bits(seg.rows))
         let sparse = std.bytes.Bytes.new()
         let postings = eligible_postings(seg, right, probe_count, mut sparse)?
+        let cache_base = result.stats.copied_postings
         result.stats.copied_postings += sparse.len() / 12
         parts.push(JoinSegment {
             seg: move seg, mask, drivers: move left, probes: move right, probe_count,
-            postings: move postings, sparse: move sparse
+            postings: move postings, sparse: move sparse, cache_base
         })
     }
     drive(parts.view_of(), plan, mut result)?
