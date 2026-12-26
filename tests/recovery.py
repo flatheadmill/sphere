@@ -206,6 +206,51 @@ with tempfile.TemporaryDirectory() as tmp:
         if phase == "opening":
             assert finish(gc)["unreferenced"]
         check([1, 4], 2)
+
+    # The audit has to finish on the old segments and both masks even
+    # when collection removes all four names before the first check.
+    for phase in ["opening", "mapped"]:
+        directory = "audit-" + phase
+        seed()
+        db(*delete)
+        inv = db("inspect")
+        retired = sorted(e[k]["key"] for e in inv["entries"] for k in ["file", "mask"])
+        files = [work / directory / f"sphere.{inv['directory']}.{k}" for k in retired]
+        assert len(files) == 4 and all(path.exists() for path in files)
+        with paused(phase, "db", directory, "audit") as reader:
+            db(*merge)
+            assert db("inspect")["generation"] == inv["generation"] + 1
+            gc = launch(("db", directory, "gc", "apply"))
+            if phase == "opening":
+                blocked(gc)
+                assert all(path.exists() for path in files)
+            else:
+                assert finish(gc)["unreferenced"] == retired
+                assert not any(path.exists() for path in files)
+        assert finish(reader) == dict(generation=inv["generation"], segments=2, physical=4, live=2)
+        if phase == "opening":
+            assert finish(gc)["unreferenced"] == retired
+        check([1, 4], 2)
+
+    # Lengths are checked under the pin, contents only after release.
+    directory = "audit-damage"
+    seed()
+    db(*delete)
+    inv = db("inspect")
+    for item, reason in [(inv["receipts"][0]["log"], "receipt_checksum"),
+                         (inv["entries"][0]["file"], "segment_header"),
+                         (inv["entries"][1]["mask"], "wrong_mask")]:
+        path = work / directory / f"sphere.{inv['directory']}.{item['key']}"
+        saved = path.read_bytes()
+        path.write_bytes(saved[:-1])
+        p = launch(("db", directory, "audit"), STOP_AT="mapped", GATE="gate")
+        assert json.loads(finish(p, ok=False)) == {"error": "artifact_size"}
+        path.write_bytes(b"?" + saved[1:])
+        with paused("mapped", "db", directory, "audit") as reader:
+            blocked(reader)
+        assert json.loads(finish(reader, ok=False)) == {"error": reason}
+        path.write_bytes(saved)
+
     # Both sides of a join come from the same pinned generation.
     directory = "join-reader"
     source = work / "input"

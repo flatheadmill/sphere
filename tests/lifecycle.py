@@ -53,6 +53,8 @@ with tempfile.TemporaryDirectory() as tmp:
     nonce = json.loads(run("init", directory).stdout)["directory"]
     run("init", directory, ok=False)
     check([])
+    assert db("audit", "physical") == db("audit")
+    assert b"usage" in reject("audit", "invalid")
     assert not db("merge")["changed"]
     empty = Path(tmp) / "empty"
     empty.touch()
@@ -104,6 +106,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # A bad inventory or a wrong reference must stop collection as well
     # as queries. Keep every referenced file, not just the first match.
     inv = db("inspect")
+    assert db("audit") == db("audit", "physical") == dict(
+        generation=inv["generation"], segments=3, physical=5, live=3)
     files = [artifact(e["file"]) for e in inv["entries"]]
     masks = [artifact(e["mask"]) for e in inv["entries"] if e["deleted"]]
     log = artifact(inv["receipts"][-1]["log"])
@@ -112,10 +116,14 @@ with tempfile.TemporaryDirectory() as tmp:
         saved = path.read_bytes()
         path.unlink()
         reject("query", request=dict(world, limit=0))
+        reject("audit")
         path.write_bytes(saved[:-1])
         reject("query", request=world)
+        reject("audit")
         path.write_bytes(other.read_bytes() if other else b"?" + saved[1:])
         reject("query", request=world)
+        reject("audit")
+        reject("audit", "physical")
         names = set(directory.iterdir())
         reject("gc", "apply")
         assert set(directory.iterdir()) == names
@@ -125,12 +133,12 @@ with tempfile.TemporaryDirectory() as tmp:
     saved = log.read_bytes()
     log.write_bytes(saved[:16] + b"!" + saved[17:])
     assert db("query", request=world)["total"] == 3
-    reject("audit")
+    assert b"receipt_checksum" in reject("audit")
     reject("add", source, "one", 2)
     log.write_bytes(saved)
     saved = files[-1].read_bytes()
     files[-1].write_bytes(saved[:200] + bytes([saved[200] ^ 1]) + saved[201:])
-    reject("audit")
+    assert b"section_checksum" in reject("audit")
     reject("merge")
     files[-1].write_bytes(saved)
 
@@ -141,6 +149,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert db("delete", request=[6, 7])["deleted"] == 1
     check([])
     assert db("audit")["physical"] == 3
+    assert db("audit", "physical") == db("audit")
     assert db("merge")["segments"] == 0
     assert db("audit")["physical"] == 0
     assert db("add", source, "two", 2)["base"] == 8
@@ -194,8 +203,16 @@ with tempfile.TemporaryDirectory() as tmp:
     left.write_bytes(y)
     right.write_bytes(x)
     reject("query", request=world)
+    assert b"wrong_segment" in reject("audit")
     left.write_bytes(x)
     right.write_bytes(y)
+    # A later length error precedes an earlier checksum error.
+    left.write_bytes(x[:200] + bytes([x[200] ^ 1]) + x[201:])
+    right.write_bytes(y[:-1])
+    assert b"artifact_size" in reject("audit")
+    right.write_bytes(y)
+    assert b"section_checksum" in reject("audit")
+    left.write_bytes(x)
     db("merge")
     assert db("inspect")["entries"][0]["end"] == 4
     assert db("add", source, "holes-again", 1)["base"] == 4
@@ -205,6 +222,7 @@ with tempfile.TemporaryDirectory() as tmp:
     logs[0].write_bytes(y)
     logs[1].write_bytes(x)
     reject("inspect")
+    assert b"receipt_checksum" in reject("audit")
     logs[0].write_bytes(x)
     logs[1].write_bytes(y)
     check([1, 3, 5, 7])
