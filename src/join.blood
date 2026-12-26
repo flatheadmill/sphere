@@ -162,8 +162,43 @@ priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape) -> bool {
     intersects(a, b, mut stats.edge_pairs)
 }
 
+// Direct mapping keeps the cache local to a request. Oversized
+// geometries share one scratch slot rather than enlarging every slot.
+priv const SLOTS: u64 = 257
+
+priv struct ProbeCache {
+    keys: Vec<u64>
+    shapes: Vec<Shape>
+}
+
+priv fn probe_cache() -> ProbeCache {
+    let shapes: Vec<Shape> = []
+    for i in 0..(SLOTS + 1) { shapes.push(shape()) }
+    ProbeCache { keys: Vec.filled(SLOTS + 1, 0), shapes: move shapes }
+}
+
+priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment, row: u64)
+    -> u64 fails { Rejection } {
+    let ordinal = word(seg.ordinals, row * 8)
+    if ordinal == 0 { fail reject("ordinal") }
+    let slot = ordinal % SLOTS
+    if cache.keys[slot] == ordinal { return slot }
+    let data = item(seg.geometry, row)?
+    if data.len < 10 { fail reject("short_geometry") }
+    if std.bytes.load_u32_le(data, 2) > 1024 {
+        slot = SLOTS
+        if cache.keys[slot] == ordinal { return slot }
+    }
+    decode_geometry(mut cache.shapes[slot].geometry, data, false)?
+    prepare(mut cache.shapes[slot])
+    cache.keys[slot] = ordinal
+    stats.probe_decodes += 1
+    stats.vertices += cache.shapes[slot].geometry.vertices.len()
+    slot
+}
+
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
-    mut b: Shape, mut ranges: Vec<CellRange>, mut result: JoinResult) fails { Rejection } {
+    mut cache: ProbeCache, mut ranges: Vec<CellRange>, mut result: JoinResult) fails { Rejection } {
     let cap = Probe { center: a.geometry.vertices[0].p, chord: a.extent }
     for j in 0..parts.len {
         if parts[j].probe_count == 0 { continue }
@@ -190,10 +225,8 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                     mark(mut result.seen[j], row)?
                     result.stats.distinct_probes += 1
                 }
-                decode_shape(mut b, parts[j].seg, row)?
-                result.stats.probe_decodes += 1
-                result.stats.vertices += b.geometry.vertices.len()
-                if compare_shapes(mut result.stats, a, b) {
+                let slot = lookup_probe(mut cache, mut result.stats, parts[j].seg, row)?
+                if compare_shapes(mut result.stats, a, cache.shapes[slot]) {
                     record_hit(mut result, plan, driver, probe)?
                     if !plan.pairs && !plan.self_join && plan.return_driver { return }
                 }
@@ -205,7 +238,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
 priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { Rejection } {
     if result.stats.probe_rows == 0 { return }
     let a = shape()
-    let b = shape()
+    let cache = probe_cache()
     let ranges: Vec<CellRange> = []
     for i in 0..parts.len {
         for k in 0..parts[i].drivers.words.len() {
@@ -217,7 +250,7 @@ priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { 
                 decode_shape(mut a, parts[i].seg, row)?
                 result.stats.driver_decodes += 1
                 result.stats.vertices += a.geometry.vertices.len()
-                probe_segments(parts, plan, driver, a, mut b, mut ranges, mut result)?
+                probe_segments(parts, plan, driver, a, mut cache, mut ranges, mut result)?
             }
         }
     }
