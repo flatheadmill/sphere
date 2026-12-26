@@ -278,7 +278,7 @@ priv fn expand_terms(mut work: Expansion, plan: TextPlan, seg: Segment, mask: [u
 // Cell candidates alone cannot settle the bound since they can change
 // with the layout of the segments.
 priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
-    mask: [u8], keep: Bits, window: Window, mut probes: JoinStats) -> Bits fails { Rejection } {
+    mask: [u8], keep: Bits, window: Window, mut spatial_work: LiteralWork) -> Bits fails { Rejection } {
     // A later segment can still exceed the expansion limit. Give
     // that error precedence, just as a single merged segment would.
     let flags = expand_terms(mut work, plan, seg, mask)?
@@ -308,11 +308,11 @@ priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
     }
     if window is .Intersects { literal, .. } {
         let bound = plan.request.max_candidates
-        let hits = literal_rows(seg, mask, rows, literal, bound, mut probes)?
+        let hits = literal_rows(seg, mask, rows, literal, bound, mut spatial_work)?
         // Probe counts cover all segments visited so far.
-        work.stats.geometry_decodes = probes.probe_decodes
-        work.stats.candidates = probes.matches
-        work.excess_rows = probes.matches > bound
+        work.stats.geometry_decodes = spatial_work.probes.probe_decodes
+        work.stats.candidates = spatial_work.probes.matches
+        work.excess_rows = spatial_work.probes.matches > bound
         return move hits
     }
     move rows
@@ -350,8 +350,8 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
             plan.ranges.len() > 0 || plan.scopes.len() > 0) {
         // A property miss could hide a missed intersection. Check the
         // unrestricted spatial result as well as the combined answer.
-        let probes: JoinStats = std.Default.default()
-        spatial = literal_rows(seg, mask, bits(0), literal, std.u64.MAX, mut probes)?
+        let spatial_work: LiteralWork = std.Default.default()
+        spatial = literal_rows(seg, mask, bits(0), literal, std.u64.MAX, mut spatial_work)?
     }
     let stats: TextStats = std.Default.default()
     for row in 0..seg.rows {
@@ -393,7 +393,7 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
     let started = std.perf.now_ns()
     let work = Expansion { seen: Map.new(), excess_rows: false, stats: std.Default.default() }
     let stats: SelectionStats = std.Default.default()
-    let probes: JoinStats = std.Default.default()
+    let spatial_work: LiteralWork = std.Default.default()
     stats.single_range = plan.single_range
     stats.exact = Vec.filled(plan.exact.len(), std.Default.default())
     stats.ranges = Vec.filled(plan.ranges.len(), std.Default.default())
@@ -425,9 +425,9 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         // Even an empty range cannot reduce the number of live words
         // expanded across the directory. Only the row count is local.
         if plan.text is .Some(t) {
-            keep = candidate_rows(mut work, t, seg, mask, keep, plan.window, mut probes)?
+            keep = candidate_rows(mut work, t, seg, mask, keep, plan.window, mut spatial_work)?
         } else if plan.window is .Intersects { literal, .. } {
-            keep = literal_rows(seg, mask, keep, literal, std.u64.MAX, mut probes)?
+            keep = literal_rows(seg, mask, keep, literal, std.u64.MAX, mut spatial_work)?
         } else if plan.window is .Cap { cap: q } {
             filter_cap(mut keep, seg, q, mut stats.geometry_decodes)?
         }
@@ -435,7 +435,7 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
     }
     if work.excess_rows { fail reject("text_candidates") }
     if plan.window is .Intersects { literal, prepare_ns } {
-        stats.literal = .Some(literal_stats(literal, prepare_ns, probes))
+        stats.literal = .Some(literal_stats(literal, prepare_ns, spatial_work))
     }
     if plan.text is .Some(t) {
         let selected = std.perf.now_ns()

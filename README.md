@@ -417,14 +417,27 @@ Use the intersection test alone or with property or text conditions.
 It takes the place of the cap, so omit both `center` and `radians`.
 It is not available on either side of a join or in single segment queries.
 
-The `intersects` counts describe the search before the output limit.
-`candidates` counts anchor postings visited, `live_candidates` excludes
-deletions and `eligible` counts those that pass the other conditions,
-including word postings. A segment with no eligible rows after the
-other conditions needs no cell search. Of the `geometry_decodes`,
-`cap_rejects` and `box_rejects` count pairs ruled out by bounds.
-`comparisons` counts the remaining pairs and `edge_pairs` counts pairs
-of arcs tested.
+The search can read a small set of selected geometries directly.
+Otherwise it searches the anchor index and tests the row number in
+each posting against the selection. A segment with no rows left after
+the other conditions needs neither search. Without other conditions
+the search always uses the index.
+
+The `intersects` counts describe the work before the output limit:
+
+* `direct_segments`, `direct_rows` and `direct_bytes` count segments,
+  rows and encoded geometry bytes read directly.
+* `ranges` and `range_postings` count the cell ranges found and the
+  postings they cover. A long list can make a direct search cheaper
+  even after finding the ranges.
+* `cell_segments` counts segments searched through the postings.
+  `candidates` counts postings visited, `live_candidates` excludes
+  deletions and `eligible` counts those that pass the other conditions,
+  including word postings.
+* `geometry_decodes` is the sum of `direct_rows` and `eligible`.
+  `cap_rejects` and `box_rejects` count pairs ruled out by bounds.
+  `comparisons` counts the remaining pairs and `edge_pairs` counts
+  pairs of arcs tested.
 
 With text, `intersects.matches` equals `text.candidates`. Checking that
 the words occur in one string can still reduce the final `total`.

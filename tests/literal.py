@@ -83,8 +83,9 @@ def check(deleted):
     for a, b in zip(results, again, strict=True):
         assert a["total"] == b["total"] and a["matches"] == b["matches"]
         s = a["intersects"]
-        assert s["candidates"] >= s["live_candidates"] >= s["eligible"] == s["geometry_decodes"]
-        assert s["eligible"] == s["cap_rejects"] + s["box_rejects"] + s["comparisons"]
+        assert s["range_postings"] >= s["candidates"] >= s["live_candidates"] >= s["eligible"]
+        assert s["geometry_decodes"] == s["eligible"] + s["direct_rows"]
+        assert s["geometry_decodes"] == s["cap_rejects"] + s["box_rejects"] + s["comparisons"]
         assert s["comparisons"] >= s["matches"]
         if "text" in a:
             assert s["matches"] == a["text"]["candidates"]
@@ -166,4 +167,44 @@ with tempfile.TemporaryDirectory() as temp:
         if step in ["merged", "compacted"]:
             db("merge")
         check(step in ["masked", "compacted"])
+    # All anchors coincide. The first selection is small enough to
+    # skip the index. The second fits only after counting postings.
+    # The third uses the cell ranges.
+    directory = root / "choices"
+    run("init", directory, settings)
+    with (root / "points").open("wb") as stream:
+        for count in (2, 12, 32):
+            for i in range(512):
+                name = "River Parks" if count == 32 else "River Park"
+                f = dict(type="Feature", geometry=point(1, 1),
+                         properties=dict(name=name, keep=i < count))
+                stream.write(b'\x1e' + json.dumps(f).encode() + b'\n')
+    db("add", root / "points", "points", 512)
+    expected = [1, 2, *range(513, 525), *range(1025, 1057)]
+    for step in ("split", "masked", "compacted"):
+        if step == "masked":
+            gone = [1, 513, 1025]
+            db("delete", req=gone)
+            expected = [i for i in expected if i not in gone]
+        if step == "compacted":
+            db("merge")
+        q = dict(intersects=region, path=["keep"], eq=True,
+                 text=dict(text, max_candidates=len(expected)))
+        r, none = db("verify", req=[q, dict(q, path=["missing"])])
+        assert ordinals(r) == expected and r["text"]["candidates"] == len(expected)
+        assert not none["total"] and not none["intersects"]["ranges"]
+        s = r["intersects"]
+        assert s["direct_bytes"] == 18 * s["direct_rows"]
+        assert s["geometry_decodes"] == s["eligible"] + s["direct_rows"] == len(expected)
+        if step == "compacted":
+            assert s["direct_segments"] == 1 and s["cell_segments"] == 0
+            assert s["range_postings"] == 1533 and s["candidates"] == 0
+        else:
+            assert s["direct_segments"] == 2 and s["cell_segments"] == 1
+            assert s["range_postings"] == 1024 and s["candidates"] == 512
+            assert s["eligible"] == (32 if step == "split" else 31)
+        short = dict(text, max_candidates=len(expected)-1)
+        db("query", req=dict(q, text=short, limit=0), error="text_candidates")
+        short = dict(text, max_candidates=1, max_expansions=2)
+        db("query", req=dict(q, text=short), error="text_expansions")
     print("literal admission, membership, candidate limits and stored comparisons passed")

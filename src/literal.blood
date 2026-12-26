@@ -16,10 +16,24 @@ priv fn literal_window(n: std.json.DocNode) -> Window fails { Rejection } {
     .Intersects { literal: move literal, prepare_ns: std.perf.now_ns() - start }
 }
 
+@derive(Default)
+priv struct LiteralWork {
+    probes: JoinStats
+    cell_segments: u64
+    direct_segments: u64
+    direct_bytes: u64
+    range_postings: u64
+}
+
 @derive(std.Json)
 priv struct LiteralStats {
     vertices: u64
     prepare_ns: u64
+    cell_segments: u64
+    direct_segments: u64
+    direct_rows: u64
+    direct_bytes: u64
+    range_postings: u64
     ranges: u64
     candidates: u64
     live_candidates: u64
@@ -34,9 +48,13 @@ priv struct LiteralStats {
     intersection_ns: u64
 }
 
-priv fn literal_stats(literal: Shape, prepare_ns: u64, s: JoinStats) -> LiteralStats {
+priv fn literal_stats(literal: Shape, prepare_ns: u64, work: LiteralWork) -> LiteralStats {
+    let s = work.probes
     LiteralStats {
-        vertices: literal.geometry.vertices.len(), prepare_ns, ranges: s.ranges,
+        vertices: literal.geometry.vertices.len(), prepare_ns,
+        cell_segments: work.cell_segments, direct_segments: work.direct_segments,
+        direct_rows: s.probe_decodes - s.eligible, direct_bytes: work.direct_bytes,
+        range_postings: work.range_postings, ranges: s.ranges,
         candidates: s.candidates, live_candidates: s.live_candidates, eligible: s.eligible,
         geometry_decodes: s.probe_decodes, cap_rejects: s.cap_rejects, box_rejects: s.box_rejects,
         comparisons: s.comparisons, edge_pairs: s.edge_pairs, matches: s.matches,
@@ -44,28 +62,84 @@ priv fn literal_stats(literal: Shape, prepare_ns: u64, s: JoinStats) -> LiteralS
     }
 }
 
-// There is only one probe. Walk the original postings and test the
-// document number instead of making a second mask in posting order.
+// Count encoded bytes from the offsets without reading the geometries.
+// Even a point needs a ten byte header and two four byte coordinates.
+priv fn direct_size(t: Table, keep: Bits, selected: u64, budget: u64)
+    -> Option<u64> fails { Rejection } {
+    if selected == 0 || selected > budget / 18 { return .None }
+    let size: u64 = 0
+    for i in 0..keep.words.len() {
+        let pending = keep.words[i]
+        while pending != 0 {
+            let row = 64 * i + pending.trailing_zeros()
+            pending = pending & (pending - 1)
+            size += item(t, row)?.len
+            if size > budget { return .None }
+        }
+    }
+    .Some(size)
+}
+
+priv fn test_literal(seg: Segment, row: u64, literal: Shape, mut stored: Shape,
+    mut found: Bits, mut stats: JoinStats) fails { Rejection } {
+    stats.probe_decodes += 1
+    decode_shape(mut stored, seg, row)?
+    if compare_shapes(mut stats, literal, stored, std.Default.default()) {
+        if has(found, row) { fail reject("join_postings") }
+        mark(mut found, row)?
+        stats.matches += 1
+    }
+}
+
 priv fn literal_rows(seg: Segment, mask: [u8], keep: Bits, literal: Shape,
-    bound: u64, mut stats: JoinStats) -> Bits fails { Rejection } {
+    bound: u64, mut work: LiteralWork) -> Bits fails { Rejection } {
     check_anchors(seg)?
     let found = bits(seg.rows)
-    if keep.size != 0 && count_rows(keep) == 0 { return move found }
+    let selected = count_rows(keep)
+    if keep.size != 0 && selected == 0 { return move found }
+
+    // For a small selection even finding the cell ranges can cost
+    // more than reading the selected geometries. Allow one byte per
+    // four rows up to 32 KiB before searching the cell index.
+    let budget = if seg.rows / 4 < 32768 { seg.rows / 4 } else { 32768 }
+    let direct = direct_size(seg.geometry, keep, selected, budget)?
     let ranges: CellRanges = std.Default.default()
-    let distance: Threshold = std.Default.default()
-    shape_ranges(seg.cells, [], literal, distance, mut ranges, mut stats)?
+    if direct is .None {
+        shape_ranges(seg.cells, [], literal, std.Default.default(), mut ranges, mut work.probes)?
+        // A broad search can still save a long walk through postings.
+        // Testing a posting costs about as much as decoding one byte.
+        let postings: u64 = 0
+        for span in ranges.spans { postings += span.end - span.start }
+        work.range_postings += postings
+        if postings > budget {
+            direct = direct_size(seg.geometry, keep, selected, postings)?
+        }
+    }
+
     let stored = shape()
-    for span in ranges.spans {
-        for at in span.start..span.end {
-            let .Some(row) = eligible_row(seg.cells, at, seg.rows, mask, keep, mut stats)?
-                else { continue }
-            stats.probe_decodes += 1
-            decode_shape(mut stored, seg, row)?
-            if compare_shapes(mut stats, literal, stored, distance) {
-                if has(found, row) { fail reject("join_postings") }
-                mark(mut found, row)?
-                stats.matches += 1
-                if stats.matches > bound { return move found }
+    if direct is .Some(bytes) {
+        work.direct_segments += 1
+        work.direct_bytes += bytes
+        for i in 0..keep.words.len() {
+            let pending = keep.words[i]
+            while pending != 0 {
+                let row = 64 * i + pending.trailing_zeros()
+                pending = pending & (pending - 1)
+                if masked(mask, row) { continue }
+                test_literal(seg, row, literal, mut stored, mut found, mut work.probes)?
+                if work.probes.matches > bound { return move found }
+            }
+        }
+    } else {
+        // Walk the original postings and test the document number
+        // instead of making a second mask in posting order.
+        work.cell_segments += 1
+        for span in ranges.spans {
+            for at in span.start..span.end {
+                let .Some(row) = eligible_row(seg.cells, at, seg.rows, mask, keep, mut work.probes)?
+                    else { continue }
+                test_literal(seg, row, literal, mut stored, mut found, mut work.probes)?
+                if work.probes.matches > bound { return move found }
             }
         }
     }
