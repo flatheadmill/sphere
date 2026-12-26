@@ -130,7 +130,7 @@ def roles(l, r, pairs):
         assert got["total"] == len(expected) and result == expected[:limit], (got, expected)
         s = got["stats"]
         assert s["eligible"] == s["ordered_skips"] + s["settled_skips"] + s["cache_hits"] + s["probe_decodes"]
-        assert s["cache_hits"] + s["probe_decodes"] == s["cap_rejects"] + s["comparisons"]
+        assert s["cache_hits"] + s["probe_decodes"] == s["cap_rejects"] + s["box_rejects"] + s["comparisons"]
         assert s["candidates"] >= s["live_candidates"] >= s["eligible"] >= s["comparisons"]
 
 

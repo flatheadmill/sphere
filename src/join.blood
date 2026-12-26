@@ -88,6 +88,7 @@ priv struct JoinStats {
     distinct_probes: u64
     vertices: u64
     cap_rejects: u64
+    box_rejects: u64
     comparisons: u64
     edge_pairs: u64
     matches: u64
@@ -165,6 +166,10 @@ priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape) -> bool {
     let bound = a.extent + b.extent + PAD
     if dot(delta, delta) > bound * bound {
         stats.cap_rejects += 1
+        return false
+    }
+    if a.axis == b.axis && disjoint(a.bounds, b.bounds) {
+        stats.box_rejects += 1
         return false
     }
     stats.comparisons += 1

@@ -1,15 +1,33 @@
 namespace sphere
 
+@derive(Copy, Default)
+priv struct ChartBox {
+    left: f64
+    right: f64
+    bottom: f64
+    top: f64
+}
+
+// In the common chart every edge is straight and its endpoints
+// bound the whole edge. Rounding the ratios preserves their order.
+priv fn disjoint(a: ChartBox, b: ChartBox) -> bool {
+    a.left > b.right || b.left > a.right || a.bottom > b.top || b.bottom > a.top
+}
+
 priv struct Shape {
     geometry: Geometry
     axis: u8
     extent: f64
+    bounds: ChartBox
     points: Vec<V>
     ends: Vec<u64>
 }
 
 priv fn shape() -> Shape {
-    Shape { geometry: empty_geometry(), axis: 0, extent: 0.0, points: [], ends: [] }
+    Shape {
+        geometry: empty_geometry(), axis: 0, extent: 0.0,
+        bounds: std.Default.default(), points: [], ends: []
+    }
 }
 
 priv fn prepare(mut s: Shape) {
@@ -17,10 +35,23 @@ priv fn prepare(mut s: Shape) {
     s.extent = reach(s.geometry)
     s.points.clear()
     s.ends.clear()
+    for i in 0..s.geometry.vertices.len() {
+        let p = chart(s.axis, s.geometry.vertices[i].p)
+        if s.geometry.kind == AREA { s.points.push(p) }
+        let x = p.x / p.z
+        let y = p.y / p.z
+        if i == 0 {
+            s.bounds = ChartBox { left: x, right: x, bottom: y, top: y }
+        } else {
+            s.bounds.left = s.bounds.left.min(x)
+            s.bounds.right = s.bounds.right.max(x)
+            s.bounds.bottom = s.bounds.bottom.min(y)
+            s.bounds.top = s.bounds.top.max(y)
+        }
+    }
     if s.geometry.kind == LINE {
         for i in 1..s.geometry.vertices.len() { s.ends.push(i) }
     } else if s.geometry.kind == AREA {
-        for v in s.geometry.vertices { s.points.push(chart(s.axis, v.p)) }
         for r in s.geometry.rings {
             for i in r.start..r.end { s.ends.push(following(r, i)) }
         }
