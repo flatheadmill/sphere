@@ -9,18 +9,25 @@ priv struct Cap {
     chord: f64
     opposite: f64
     sine: f64
+    cosine: f64
 }
 
 priv fn cap(c: V, radius: f64) -> Cap fails { Rejection } {
     if !radius.is_finite() || radius <= 0.0 || radius > PI { fail reject("radius") }
     let (s, t) = std.f64.sin_cos(radius * 0.5)
-    Cap { center: c, radians: radius, chord: 2.0 * s, opposite: 2.0 * t, sine: radius.sin() }
+    let (sine, cosine) = std.f64.sin_cos(radius)
+    Cap { center: c, radians: radius, chord: 2.0 * s, opposite: 2.0 * t, sine, cosine }
 }
 
 // Use the shorter of the chord to the center and the chord to the
 // antipode. A chord near a diameter loses the last bits of the angle.
 priv fn covers(q: Cap, p: V) -> bool {
     if q.radians == PI { return true }
+    if q.radians == PI * 0.5 {
+        let d = dot(p, q.center)
+        if d.abs() > 1e-15 { return d > 0.0 }
+        return precise_dot(p, q.center) >= 0.0
+    }
     if q.radians > PI * 0.5 {
         let d = add(p, q.center)
         return dot(d, d).sqrt() >= q.opposite
@@ -37,8 +44,20 @@ priv fn hits_edge(q: Cap, a: V, b: V) -> bool {
     if length == 0.0 { return false }
     let normal = scale(n, 1.0 / length)
     if side(normal, a, q.center) < 0.0 || side(normal, q.center, b) < 0.0 { return false }
-    let d = side(a, b, q.center).abs()
-    d == 0.0 || 2.0 * d / length <= q.sine
+    // Sine rounds to one just below a right angle. Use the length
+    // of the tangential component there instead.
+    if q.radians > PI * 0.25 {
+        let tangent = cross(normal, q.center)
+        return dot(tangent, tangent).sqrt() >= q.cosine
+    }
+    // A sign filter does not certify the magnitude near a threshold.
+    let u = sub(b, a)
+    let v = sub(q.center, a)
+    let d = dot(a, cross(u, v)).abs()
+    let threshold = 0.5 * length * q.sine
+    let gap = d - threshold
+    if gap * gap > 1e-28 * dot(u, u) * dot(v, v) { return gap < 0.0 }
+    determinant(a, b, q.center).abs() <= threshold
 }
 
 priv fn matches(q: Cap, g: Geometry) -> bool {
@@ -93,4 +112,15 @@ test "closed caps test the interior of a geodesic line" {
     let p = position(0.0, 0.0)?.p
     assert !covers(cap(q.center, PI - 1e-10)?, p)
     assert covers(cap(q.center, PI)?, p)
+}
+
+test "a hemisphere includes the equator but a smaller cap does not" {
+    let north = position(0.0, 90.0)?.p
+    let a = position(0.0, 0.0)?.p
+    let b = position(10.0, 0.0)?.p
+    let small = cap(north, PI * 0.5 - 1e-8)?
+    assert !hits_edge(small, a, b)
+    assert !covers(small, a)
+    assert covers(cap(north, PI * 0.5)?, a)
+    assert covers(cap(north, PI * 0.5 + 1e-8)?, b)
 }

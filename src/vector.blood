@@ -106,8 +106,18 @@ priv fn product(mut parts: Vec<f64>, a: f64, b: f64, c: f64) {
     accumulate(mut parts, high)
 }
 
-priv fn last_part(parts: Vec<f64>) -> f64 {
-    if parts.len() == 0 { 0.0 } else { parts[parts.len() - 1] }
+priv fn estimate(parts: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for x in parts { sum += x }
+    sum
+}
+
+priv fn precise_dot(a: V, b: V) -> f64 {
+    let parts: Vec<f64> = Vec.with_capacity(6)
+    product(mut parts, a.x, b.x, 1.0)
+    product(mut parts, a.y, b.y, 1.0)
+    product(mut parts, a.z, b.z, 1.0)
+    estimate(parts)
 }
 
 priv fn determinant(a: V, b: V, c: V) -> f64 {
@@ -118,7 +128,7 @@ priv fn determinant(a: V, b: V, c: V) -> f64 {
     product(mut parts, -a.x, b.z, c.y)
     product(mut parts, -a.y, b.x, c.z)
     product(mut parts, -a.z, b.y, c.x)
-    last_part(parts)
+    estimate(parts)
 }
 
 // A translation keeps the error proportional to the two chord lengths.

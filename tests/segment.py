@@ -116,3 +116,42 @@ def exercise(folder):
 
 with tempfile.TemporaryDirectory() as directory:
     exercise(Path(directory))
+
+
+def boundaries(folder):
+    # The equator is exactly a right angle from a pole. An interior
+    # foot on the equator is exactly a latitude away from the center.
+    source = folder / "edges"
+    segment = folder / "mapped"
+    seam = math.degrees(math.atan(abs(math.sin(math.radians(-100)))))
+    examples = [
+        feature("Point", [0, 0]),
+        feature("LineString", [[-25, 0], [25, 0]]),
+        feature("Point", [0, -90]),
+        feature("LineString", [[-100, seam - 0.01], [-100, seam + 0.01]]),
+    ]
+    source.write_bytes(b"".join(b"\x1e" + json.dumps(f).encode() + b"\n" for f in examples))
+    queries = []
+    for radius in [math.pi / 2 - 1e-8, math.pi / 2, math.pi / 2 + 1e-8,
+                   math.pi - 1e-10, math.pi]:
+        answer = [4]
+        if radius >= math.pi / 2:
+            answer = [1, 2, 4]
+        if radius == math.pi:
+            answer = [1, 2, 3, 4]
+        queries.append((cap(0, 90, radius), answer))
+    queries.extend([
+        (cap(4, math.degrees(1e-14), 0.99e-14), []),
+        (cap(4, math.degrees(1e-14), 1.01e-14), [2]),
+        (cap(-100, seam, 1e-10), [4]),
+    ])
+    for scheme in ("anchor", "ancestor"):
+        run("ingest", source, segment, "e7", scheme)
+        got = run("verify", segment, request=[q for q, _ in queries])
+        assert [json.loads(x)["ordinals"] for x in got.stdout.splitlines()] == [
+            expected_rows for _, expected_rows in queries
+        ]
+
+
+with tempfile.TemporaryDirectory() as directory:
+    boundaries(Path(directory))
