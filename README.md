@@ -26,10 +26,12 @@ python3 tests/lexical.py ./sphere
 python3 tests/proximity.py ./sphere
 python3 tests/numeric.py ./sphere
 python3 tests/groups.py ./sphere
+python3 tests/domain_edges.py ./sphere
 python3 tests/conjunction.py ./sphere
 python3 tests/literal.py ./sphere
 python3 tests/features.py ./sphere
 python3 tests/recovery.py blood
+python3 tests/domain_recovery.py blood
 ```
 
 ## Single segments
@@ -95,7 +97,8 @@ names a published add for the life of the directory. A new token requests
 another copy, even when the bytes are identical.
 
 Query, join and delete requests on standard input are limited to 16 MiB.
-A directory query returns `matches` in source order and the exact `total`.
+Except for [nearest](#domain-columns-and-exact-vector-search), a directory
+query returns `matches` in source order and the exact `total`.
 A cap by itself or with just `path` and `eq` reports per-segment counts.
 With the `exact` list form it reports counts for the list instead.
 The limit applies to the entire result. Each match gives its one-based
@@ -363,6 +366,76 @@ Each group can have at most 4,294,967,295 observations and as many
 distinct terms per segment. An add can start a new batch before a
 feature would exceed the observation limit. A merge over either limit
 fails without replacing the old segments.
+
+### Domain columns and exact vector search
+
+Opt in at `init` with a `columns` declaration. For example:
+
+```sh
+cat > columns.json <<'EOF'
+{
+  "columns": {"budget":67108864, "roots":[
+    {"path":["kind"], "kind":"string"},
+    {"path":["size"], "kind":"number"},
+    {"path":["embedding"], "kind":"vector", "dimension":2}
+  ]},
+  "numeric": {"paths":[["size"]]},
+  "groups": [{"path":["history"], "children":[
+    {"name":"crop", "kind":"string"}, {"name":"year", "kind":"number"}
+  ]}]
+}
+EOF
+./sphere init parcels columns.json
+./sphere db parcels add input.geojsonseq import1
+./sphere db parcels query <<'EOF'
+{
+  "nearest":{"path":["embedding"], "vector":[3,4], "k":10},
+  "where":{"range":{"path":["size"],"gt":0},
+           "exists":[{"path":["history"],"all":[{"child":"crop","eq":"corn"}]}]}
+}
+EOF
+```
+
+This format (`SPHERE16`) gives each root field one optional slot per feature.
+Paths pass through objects only. Omission is distinct from zero or an empty
+string. Explicit null, a wrong type or a repeated scalar rejects the feature.
+Declare each root number in `numeric.paths` too. Other numeric paths retain
+ordinary array membership. At most one group and one vector are supported;
+the group children share one row per object, including `{}`. Root paths may
+not overlap one another or the group. The vector is a single value, not a
+group or a list of scalar equality terms. Keep its path disjoint from
+text and numeric paths.
+
+`nearest` requires a vector path, a query vector and a nonnegative integer
+`k`. Omit `where` for all live features, or supply the same conditions as
+one side of a join, without output options. Only live matches with a vector
+enter the ranking. The response has `generation` and up to `k` `matches`,
+each with `distance`, `ordinal`, `segment` and `row`. Order is ascending
+squared Euclidean distance, then source ordinal, across the whole directory.
+There is no normalization or graph. Stored and query vectors must match
+the declared dimension (1–65,536). Sphere rounds JSON numbers directly
+to finite binary32, nearest with ties to even. It widens both operands
+to binary64 before subtraction and accumulates in coordinate order with
+separate rounding for subtraction, squaring and addition.
+
+`columns.budget` is an additional deterministic batch charge, not a limit
+on RSS, input, dictionaries or merge. Reserve 2,048 bytes plus 1,024 per
+root or child field. Charge 64 per feature, another 24 if grouped, 64 per
+observation, and `64 + 6 × (9 + value_bytes)` per scalar slot. Use zero
+value bytes for omission, decoded UTF-8 length for strings and the raw
+number literal length **plus 10** for decimals. Each vector slot costs
+`6 × (1 + 4 × dimension)`, even when missing. Init rejects a budget below
+the fixed charge. A feature too large for a fresh batch gets `column_budget`;
+one that fits only a fresh batch starts it at the same source ordinal.
+
+Opening a reader validates the mapped columns once per invocation. Even
+ordinary directory selectors currently scan declared scalar and child
+columns and compare live matches against postings before text or spatial
+filtering. Posting counters do not include this extra work. This checks
+agreement, not a speedup. `verify` also checks predicate membership against
+stored features; it uses the same vector ranking as `query`. Audit compares
+column slots, including vector bits and deleted rows, with the stored
+Feature envelopes. Those envelopes still supply reconstructed properties.
 
 ### Text membership
 
@@ -880,7 +953,7 @@ section checksums, geometry, index order and expected cell and property
 assignments. Audit a new segment before relying on it. Do not modify a
 mapped file in place.
 
-Segment formats `SPHERE11` through `SPHERE15` include a private tree of
+Segment formats `SPHERE11` through `SPHERE16` include a private tree of
 bounding balls for each feature. Rebuild earlier experimental segments
 from source. A point has no edges and records a zero leaf count. Each
 line or ring supplies runs of up to sixteen consecutive edges. A ring's
