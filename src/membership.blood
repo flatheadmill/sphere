@@ -406,7 +406,6 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
     }
 }
 
-// Return only live rows, whether the caller is a query or a join.
 priv fn selection_stats(plan: Selector) -> SelectionStats {
     let stats: SelectionStats = std.Default.default()
     stats.single_range = plan.single_range
@@ -416,6 +415,8 @@ priv fn selection_stats(plan: Selector) -> SelectionStats {
     move stats
 }
 
+// Return only live rows, whether the caller is a query or a join.
+// The directory assigns the work. A segment cannot start more tasks.
 priv fn select_member(maps: [std.ReadMap], i: u64, plan: Selector, mut work: Expansion,
     mut stats: SelectionStats, mut spatial_work: LiteralWork) -> Bits fails { Rejection } {
     let seg = member(maps, i)?

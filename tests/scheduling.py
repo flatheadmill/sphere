@@ -51,14 +51,36 @@ def point(x):
     return dict(type="Point", coordinates=[x, 0])
 
 
+def line(*points):
+    return dict(type="LineString", coordinates=points)
+
+
+def square(x, y, r):
+    ring = [[x-r, y-r], [x+r, y-r], [x+r, y+r], [x-r, y+r], [x-r, y-r]]
+    return dict(type="MultiPolygon", coordinates=[[ring]])
+
+
 def populate():
+    # Repeat this mix in every segment. A point-only test would leave
+    # most of the edge and containment counters at zero.
+    shapes = [
+        line([-1, 0], [3, 0]), line([0.5, 0.2], [2, 0.2]),
+        line([-1, 1], [0.5, 2]), line([5.25, 0], [6, 0.5]),
+        line([-2, -2], [1, 2]), line([-4, 4], [3, -1]),
+        square(1, 0, 0.5), square(2, 2, 1), square(6, 1, 0.8),
+        line(*[[j / 8, 0.25 if j % 2 else 0.5] for j in range(33)]),
+    ]
     with source.open("w") as f:
         for i in range(4096):
             properties = dict(a=i % 7, state=str(i % 3), name="River Park",
                               tags=[dict(kind=str(i % 2))])
-            item = dict(type="Feature", geometry=point(i % 31), id=i, properties=properties)
+            if i % 512 == 41:
+                properties["rare"] = True
+            k = i % 512 - 20
+            geometry = shapes[k] if 0 <= k < len(shapes) else point(i % 31)
+            item = dict(type="Feature", geometry=geometry, id=i, properties=properties)
             print(chr(30) + json.dumps(item), file=f)
-    assert db("add", source, "data", 512)[0]["points"] == 4096
+    assert db("add", source, "data", 512)[0]["rejected"] == 0
 
 
 def geometry_byte(inv, segment, row, offset):
@@ -96,6 +118,20 @@ with tempfile.TemporaryDirectory() as tmp:
                 dict(near, **combined, features=True), dict(near, limit=10000),
                 dict(intersects=point(7)), dict(range=dict(path=["a"], gt=3)),
                 dict(near, text=text), exact, combined]
+    sparse = dict(path=["rare"], eq=True)
+    crossing = line([1, -1], [1, 1])
+    # The point at (10, 0) lies in the box but outside the root
+    # ball. The short vertical line only meets the second run of
+    # the long line.
+    diamond = line([10.1, 0.9], [9.1, 1.9], [8.1, 0.9], [9.1, -0.1])
+    requests.extend([dict(intersects=diamond, **sparse),
+                     dict(intersects=line([3.8, 0.1], [3.8, 0.55])),
+                     dict(near, **sparse), dict(intersects=point(10), **sparse),
+                     dict(intersects=crossing), dict(intersects=square(2, 0.5, 0.2)),
+                     dict(intersects=line([1, 0.15], [2, 0.25]))])
+    for geometry, value in [(point(1), 0), (point(1), 0.2), (crossing, 0.1),
+                            (line([1, 0.15], [2, 0.25]), 0.01)]:
+        requests.append(dict(within=dict(geometry=geometry, distance=dict(unit="deg", value=value))))
     compare("query", requests)
     for bad in ["0", "-1", "x", "18446744073709551616"]:
         db("query", "workers", bad, request=cap, error="positive_integer")
@@ -105,6 +141,13 @@ with tempfile.TemporaryDirectory() as tmp:
     db("delete", request=[1, 13, 512, 1029, 3081])
     for cmd in ["query", "verify"]:
         results = compare(cmd, requests)
+        for group in ["within", "intersects"]:
+            seen = {k: sum(r.get(group, {}).get(k, 0) for r in results)
+                    for item in results for k in item.get(group, {})}
+            assert seen and all(seen.values()), (group, seen)
+        assert results[3]["exact"][0]["postings"] > 0
+        assert results[3]["ranges"][0]["live_rows"] > 0
+        assert results[3]["exists"][0]["parents"] > 0
         assert results[0]["total"] == 4091 and not results[0]["matches"]
         assert len(results[1]["matches"]) == 541
         assert results[1]["matches"][-1]["ordinal"] == 544
@@ -116,11 +159,15 @@ with tempfile.TemporaryDirectory() as tmp:
     inv = db("inspect")[0]
     earlier = geometry_byte(inv, 1, 511, 0)
     later = geometry_byte(inv, 3, 0, 1)
+    equator = line([0, 0], [17, 0])
+    zero = dict(geometry=equator, distance=dict(unit="deg", value=0))
     for width in [1, 2, 4, 8]:
         for cmd in ["query", "verify"]:
             db(cmd, "workers", width, request=dict(cap, limit=0), error="geometry_shape")
             db(cmd, "workers", width, request=dict(cap, radians=1, exact=[dict(path=["state"], eq="0")]),
                error="geometry_shape")
+            db(cmd, "workers", width, request=dict(intersects=equator), error="geometry_shape")
+            db(cmd, "workers", width, request=dict(within=zero), error="geometry_shape")
     earlier[0].write_bytes(earlier[1])
     db("query", "workers", 4, request=cap, error="geometry_size")
     # This earlier row does not meet the property condition. A cap
@@ -136,4 +183,10 @@ with tempfile.TemporaryDirectory() as tmp:
     later[0].write_bytes(later[1])
     db("merge")
     compare("verify", requests)
+    # Property lookups need more rows before the reader uses two
+    # workers. Give the reader four more segments of 4096 rows.
+    for batch in ["second", "third", "fourth", "fifth"]:
+        assert db("add", source, batch, 4096)[0]["rejected"] == 0
+    properties = [exact, dict(range=dict(path=["a"], gt=3)), combined]
+    compare("query", properties)
     print("directory order, limits, masks, counters and first errors passed")

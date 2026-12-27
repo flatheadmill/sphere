@@ -6,10 +6,15 @@ namespace sphere
 priv const SPATIAL_ROWS: u64 = 512
 priv const PROPERTY_ROWS: u64 = 8192
 
-priv fn search_width(inv: Inventory, limit: u64, grain: u64) -> u64 needs { std.tasks.Tasks } {
-    let count = std.num.min(inv.entries.len(), inv.live / grain)
-    if limit == 1 || count < 2 { return 1 }
-    std.num.min(count, std.num.min(limit, std.tasks.Tasks.width()))
+priv fn search_width(inv: Inventory, requested: u64, grain: u64) -> u64 needs { std.tasks.Tasks } {
+    if requested == 1 || inv.entries.len() < 2 { return 1 }
+    // A deletion mask does not shorten the postings or the scan
+    // that verifies the stored rows.
+    let rows: u64 = 0
+    for entry in inv.entries { rows += entry.rows }
+    let count = std.num.min(inv.entries.len(), rows / grain)
+    if count < 2 { return 1 }
+    std.num.min(count, std.num.min(requested, std.tasks.Tasks.width()))
 }
 
 // Each worker owns its results. The counter assigns indices, not
@@ -86,6 +91,8 @@ priv fn add_counters(mut total: SelectionStats, part: SelectionStats) {
     }
 }
 
+// Literal searches use the same geometric tests as joins. Only the
+// probe counters apply here. Preparation belongs to the request.
 priv fn add_probes(mut total: JoinStats, part: JoinStats) {
     total.vertices += part.vertices
     total.root_rejects += part.root_rejects
@@ -93,7 +100,10 @@ priv fn add_probes(mut total: JoinStats, part: JoinStats) {
     total.leaf_pairs += part.leaf_pairs
     total.edge_pairs += part.edge_pairs
     total.vertex_pairs += part.vertex_pairs
+    total.point_angles += part.point_angles
     total.vertex_arcs += part.vertex_arcs
+    total.wedge_tests += part.wedge_tests
+    total.interior_angles += part.interior_angles
     total.ranges += part.ranges
     total.candidates += part.candidates
     total.live_candidates += part.live_candidates
@@ -107,6 +117,7 @@ priv fn add_probes(mut total: JoinStats, part: JoinStats) {
     total.ranges_ns += part.ranges_ns
     total.containment_ns += part.containment_ns
     total.intersection_ns += part.intersection_ns
+    total.distance_ns += part.distance_ns
 }
 
 priv fn add_spatial(mut total: LiteralWork, part: LiteralWork) {
@@ -116,10 +127,16 @@ priv fn add_spatial(mut total: LiteralWork, part: LiteralWork) {
     total.range_postings += part.range_postings
     add_probes(mut total.probes, part.probes)
     total.within.cells += part.within.cells
+    total.within.cuts += part.within.cuts
     total.within.bulk += part.within.bulk
     total.within.rejected += part.within.rejected
+    total.within.residents += part.within.residents
     total.within.direct += part.within.direct
     total.within.rim += part.within.rim
+    total.within.samples += part.within.samples
+    total.within.inside += part.within.inside
+    total.within.tree += part.within.tree
+    total.within.reverse += part.within.reverse
     total.within.root_hits += part.within.root_hits
     total.within.headers += part.within.headers
     total.within.ray_nodes += part.within.ray_nodes
