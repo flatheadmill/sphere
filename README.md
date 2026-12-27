@@ -597,9 +597,12 @@ and `vertex_arcs` visited for distance, chord bounds leave `point_angles`
 to measure and `wedge_tests` to locate perpendicular feet. Only feet inside
 the arc require measuring `interior_angles`.
 
-`left_ns` and `right_ns` time the two selectors. `ranges_ns` times cell
-traversal, `intersection_ns` the intersection predicate and `distance_ns`
-the additional distance work. These do not include all the work of a join.
+`left_ns` and `right_ns` time the two selections. Preparing a supplied
+geometry happens earlier and has its own `prepare_ns`. `probe_setup_ns`
+times the scan that prepares the probe postings. `traversal_ns` times the
+search from the driving rows, including collecting matches. Within that
+search, `ranges_ns` times cell traversal, `intersection_ns` the intersection
+predicate and `distance_ns` the additional distance work.
 The `matches` counter in `stats` counts successful tests, not distinct rows.
 Row searches may stop testing a row once it has a partner. Use `total` for
 the size of the requested result. The time `ns` includes selection, search

@@ -106,6 +106,8 @@ priv struct JoinStats {
     matches: u64
     left_ns: u64
     right_ns: u64
+    probe_setup_ns: u64
+    traversal_ns: u64
     ranges_ns: u64
     intersection_ns: u64
     distance_ns: u64
@@ -505,6 +507,7 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
     // A missing side or a solitary self join cannot form a pair.
     let drivers_needed: u64 = if plan.self_join { 2 } else { 1 }
     if result.stats.driver_rows >= drivers_needed && result.stats.probe_rows > 0 {
+        let setup = std.perf.now_ns()
         let base: u64 = 0
         for i in 0..parts.len() {
             let count = parts[i].probe_count
@@ -518,7 +521,10 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
             parts[i].sparse = move sparse
             parts[i].postings = move words
         }
+        let ready = std.perf.now_ns()
+        result.stats.probe_setup_ns = ready - setup
         drive(parts.view_of(), plan, mut result)?
+        result.stats.traversal_ns = std.perf.now_ns() - ready
     }
     result.stats.ns = std.perf.now_ns() - started
     write_join(inv, parts.view_of(), plan, move result)?

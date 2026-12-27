@@ -133,6 +133,8 @@ def roles(l, r, pairs):
         assert s["eligible"] == skipped + s["cache_hits"] + s["probe_decodes"]
         assert s["cache_hits"] + s["probe_decodes"] == s["cap_rejects"] + s["box_rejects"] + s["comparisons"]
         assert s["candidates"] >= s["live_candidates"] >= s["eligible"] >= s["comparisons"]
+        assert s["left_ns"] + s["right_ns"] + s["probe_setup_ns"] + s["traversal_ns"] <= s["ns"]
+        assert s["ranges_ns"] <= s["traversal_ns"]
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -176,6 +178,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for drive in ["left", "right"]:
             empty, = queries([join(a, condition("absent"), drive=drive)])
             assert empty["stats"]["scanned_postings"] == 0
+            assert empty["stats"]["probe_setup_ns"] == empty["stats"]["traversal_ns"] == 0
         response, = queries([join(a, b)])
         pair = response["matches"][0]
         assert pair["left"]["id"] == pair["right"]["id"] == 42
