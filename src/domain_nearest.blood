@@ -1,0 +1,54 @@
+namespace sphere
+
+// Use the existing directory selector for P. Ranking, output cardinality
+// and order belong to nearest, never to the predicate's output limit.
+priv fn nearest(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode,
+    fields: PropertyFields, compare: bool, workers: u64) needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { Rejection, std.sys.IoError } {
+    unique_keys(request)?
+    let .Some(c) = inv.columns else { fail reject("vector_field") }
+    let .Some(spec) = request.get("nearest") else { fail reject("nearest") }
+    if spec.len() != 3 { fail reject("nearest") }
+    let .Some(p) = spec.get("path") else { fail reject("vector_field") }
+    let path = std.bytes.Bytes.new()
+    read_path(mut path, p)?
+    if std.bytes.cmp(path, fields.vector) != .Equal { fail reject("vector_field") }
+    let field: u64 = 0
+    while field < c.roots.len() && c.roots[field].kind != "vector" { field += 1 }
+    if field == c.roots.len() { fail reject("vector_field") }
+    let .Some(n) = spec.get("k") else { fail reject("nearest_k") }
+    let .Some(k) = n.as_u64() else { fail reject("nearest_k") }
+    let .Some(v) = spec.get("vector") else { fail reject("vector_dimension") }
+    let query = vector_value(v, c.roots[field].dimension ?? 0)?
+    let top = vector_top(query.view_of(), k)?
+    if request.get("where") is .Some(predicate) {
+        if request.len() != 2 { fail reject("nearest") }
+        let plan = selector(inv, predicate, fields, false)?
+        let selected = directory_rows(inv, maps, plan, compare, workers)?
+        for i in 0..inv.entries.len() {
+            let reader = domain_reader(inv, maps, i)?
+            scan_root_vectors(mut top, reader, field, selected.rows[i])?
+        }
+    } else {
+        if request.len() != 1 { fail reject("nearest") }
+        for i in 0..inv.entries.len() {
+            let reader = domain_reader(inv, maps, i)?
+            scan_root_vectors(mut top, reader, field, live_roots(reader)?)?
+        }
+    }
+    let hits = vector_results(move top)
+    let out = std.bytes.Bytes.new()
+    let generation = inv.generation
+    out.push_str("{\"generation\":$generation,\"matches\":[")
+    for i in 0..hits.len() {
+        if i != 0 { out.push_byte(',') }
+        let hit = hits[i]
+        let ordinal = hit.ordinal
+        let distance = std.json.encode(hit.distance)
+        let key = hit.segment
+        let row = hit.row
+        out.push_str("{\"ordinal\":$ordinal,\"distance\":$distance,\"segment\":$key,\"row\":$row}")
+    }
+    out.push_str("]}\n")
+    std.sys.Stdio.write_out(out)?
+}

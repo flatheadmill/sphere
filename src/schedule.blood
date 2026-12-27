@@ -63,7 +63,7 @@ priv fn check_parts<T>(jobs: Claims, parts: Vec<Part<T>>) fails { Rejection } {
 }
 
 priv struct LocalSelection {
-    rows: Vec<(u64, Bits)>
+    rows: Vec<(u64, DomainRows)>
     stats: SelectionStats
     spatial: LiteralWork
 }
@@ -159,7 +159,7 @@ priv fn directory_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, comp
         }
         let part = Part { data: move data, error: .None }
         while claim(jobs) is .Some(i) {
-            let found = select_member(maps, i, plan, mut work,
+            let found = select_member(inv, maps, i, plan, mut work,
                 mut part.data.stats, mut part.data.spatial) catch {
                 Rejection { reason } => {
                     stop(jobs, mut part, i, move reason)
@@ -173,14 +173,15 @@ priv fn directory_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, comp
     check_parts(jobs, parts)?
     let stats = selection_stats(plan)
     let spatial: LiteralWork = std.Default.default()
-    let rows: Vec<Bits> = []
-    for _ in 0..n { rows.push(bits(0)) }
+    let rows: Vec<DomainRows> = []
+    for i in 0..n { rows.push(DomainRows { id: root_id(inv, i), rows: bits(0) }) }
     for i in 0..parts.len() {
         add_counters(mut stats, parts[i].data.stats)
         add_spatial(mut spatial, parts[i].data.spatial)
         for j in 0..parts[i].data.rows.len() {
             let index = parts[i].data.rows[j].0
-            rows[index] = std.mem.replace(mut parts[i].data.rows[j].1, bits(0))
+            rows[index] = std.mem.replace(mut parts[i].data.rows[j].1,
+                DomainRows { id: root_id(inv, index), rows: bits(0) })
         }
     }
     spatial_stats(plan, mut stats, mut spatial)
@@ -194,7 +195,7 @@ priv fn directory_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, comp
 
 // Complete selection before starting verification. A selection
 // error in a later segment precedes any verification error.
-priv fn check_directory(inv: Inventory, maps: [std.ReadMap], plan: Selector, rows: [Bits],
+priv fn check_directory(inv: Inventory, maps: [std.ReadMap], plan: Selector, rows: [DomainRows],
     fields: PropertyFields, width: u64) needs { std.tasks.Tasks } fails { Rejection } {
     let jobs = claims(rows.len)
     let parts = std.tasks.run_workers(width, |_: u64| -> Part<()> {
@@ -202,7 +203,7 @@ priv fn check_directory(inv: Inventory, maps: [std.ReadMap], plan: Selector, row
         while claim(jobs) is .Some(i) {
             try {
                 let seg = member(maps, i)?
-                check_membership(plan, seg, mask_for(maps, i), rows[i], fields, inv.groups)?
+                check_membership(plan, seg, mask_for(maps, i), rows[i].rows, fields, inv.groups)?
             } catch {
                 Rejection { reason } => {
                     stop(jobs, mut part, i, move reason)
@@ -218,7 +219,7 @@ priv fn check_directory(inv: Inventory, maps: [std.ReadMap], plan: Selector, row
 // A cap query verifies each segment as it goes. It reports separate
 // counters for each segment, even after reaching the output limit.
 priv fn search_caps(inv: Inventory, maps: [std.ReadMap], spec: Request, compare: bool,
-    fields: PropertyFields, width: u64) -> (Vec<Bits>, Vec<Stats>)
+    fields: PropertyFields, width: u64) -> (Vec<DomainRows>, Vec<Stats>)
     needs { std.tasks.Tasks } fails { Rejection } {
     let n = inv.entries.len()
     let jobs = claims(n)
@@ -240,14 +241,14 @@ priv fn search_caps(inv: Inventory, maps: [std.ReadMap], spec: Request, compare:
         move part
     })
     check_parts(jobs, parts)?
-    let rows: Vec<Bits> = []
-    for _ in 0..n { rows.push(bits(0)) }
+    let rows: Vec<DomainRows> = []
+    for i in 0..n { rows.push(DomainRows { id: root_id(inv, i), rows: bits(0) }) }
     let stats: Vec<Stats> = Vec.filled(n, std.Default.default())
     for i in 0..parts.len() {
         for j in 0..parts[i].data.len() {
             let index = parts[i].data[j].0
             stats[index] = parts[i].data[j].1.stats
-            rows[index] = std.mem.replace(mut parts[i].data[j].1.hits, bits(0))
+            rows[index].rows = std.mem.replace(mut parts[i].data[j].1.hits, bits(0))
         }
     }
     (move rows, move stats)

@@ -525,9 +525,11 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
         let seg = member(maps, i)?
         check_anchors(seg)?
         let mask = mask_for(maps, i)
-        let left = std.mem.replace(mut l.rows[i], bits(0))
+        check_rows(root_id(inv, i), l.rows[i])?
+        if !plan.self_join { check_rows(root_id(inv, i), r.rows[i])? }
+        let left = std.mem.replace(mut l.rows[i].rows, bits(0))
         let right = if plan.self_join { Bits { words: left.words.clone(), size: left.size } }
-            else { std.mem.replace(mut r.rows[i], bits(0)) }
+            else { std.mem.replace(mut r.rows[i].rows, bits(0)) }
         if plan.drive_right { std.mem.swap(mut left, mut right) }
         result.stats.driver_rows += count_rows(left)
         let probe_count = count_rows(right)

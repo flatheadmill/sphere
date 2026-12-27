@@ -1,0 +1,196 @@
+namespace sphere
+
+// Row numbers have meaning only inside this pinned directory generation,
+// immutable segment and declared domain. The generation also binds liveness.
+@derive(Copy, Eq)
+priv struct DomainId {
+    directory: u64
+    generation: u64
+    key: u64
+    stamp: u64
+    domain: u64
+    rows: u64
+}
+
+@derive(Copy)
+priv struct DomainReader {
+    root: DomainId
+    seg: Segment
+    mask: [u8]
+}
+
+priv struct DomainRows {
+    id: DomainId
+    rows: Bits
+}
+
+@derive(Copy)
+priv struct DomainColumn {
+    id: DomainId
+    field: u64
+    kind: u64
+    dimension: u64
+    bytes: LeafBytes
+}
+
+priv fn root_id(inv: Inventory, i: u64) -> DomainId {
+    let e = inv.entries[i]
+    DomainId { directory: inv.directory, generation: inv.generation, key: e.file.key,
+        stamp: e.file.stamp, domain: 0, rows: e.rows }
+}
+
+priv fn domain_reader(inv: Inventory, maps: [std.ReadMap], i: u64)
+    -> DomainReader from { maps } fails { Rejection } {
+    if i >= inv.entries.len() || i >= maps.len / 2 { fail reject("column_reader") }
+    let id = root_id(inv, i)
+    let seg = member(maps, i)?
+    let data = maps[2 * i + 1].view_of()
+    if id.stamp != seg.stamp || seg.rows != id.rows || seg.version != 6 ||
+        data.len != inv.entries[i].mask.bytes ||
+        (data.len != 0 && (data.len < 32 || word(data, 8) != id.key ||
+            word(data, 24) != inv.entries[i].deleted)) { fail reject("column_reader") }
+    DomainReader { root: id, seg, mask: mask_for(maps, i) }
+}
+
+priv fn child_id(reader: DomainReader) -> DomainId fails { Rejection } {
+    if word(reader.seg.manifest, 32) != 2 { fail reject("column_domain") }
+    let id = reader.root
+    id.domain = 1
+    id.rows = word(reader.seg.manifest, 88)
+    id
+}
+
+priv fn domain_column(reader: DomainReader, field: u64)
+    -> DomainColumn from { reader } fails { Rejection } {
+    let entry = field_record(reader.seg, field)?
+    let id = if word(entry, 8) == 0 { reader.root } else { child_id(reader)? }
+    DomainColumn { id, field, kind: word(entry, 24), dimension: word(entry, 48),
+        bytes: physical_leaf(reader.seg, field)? }
+}
+
+priv fn check_rows(id: DomainId, selected: DomainRows) fails { Rejection } {
+    let n = id.rows
+    if id != selected.id || n > 0xffffffff || selected.rows.size != n ||
+        selected.rows.words.len() != (n + 63) / 64 ||
+        (n % 64 != 0 && selected.rows.words[n / 64] >> (n % 64) != 0) {
+        fail reject("column_selection")
+    }
+}
+
+priv fn intersect_domain(mut keep: DomainRows, other: DomainRows) fails { Rejection } {
+    check_rows(keep.id, keep)?
+    check_rows(keep.id, other)?
+    intersect_rows(mut keep.rows, other.rows)
+}
+
+priv fn live_roots(reader: DomainReader) -> DomainRows fails { Rejection } {
+    let rows = bits(reader.root.rows)
+    for row in 0..reader.root.rows {
+        if !masked(reader.mask, row) { mark(mut rows, row)? }
+    }
+    DomainRows { id: reader.root, rows: move rows }
+}
+
+priv fn project_children(reader: DomainReader, children: DomainRows) -> DomainRows fails { Rejection } {
+    check_rows(child_id(reader)?, children)?
+    let group = read_group(reader.seg.groups, 0, reader.root.rows)?
+    let rows = bits(reader.root.rows)
+    for parent in 0..reader.root.rows {
+        if masked(reader.mask, parent) { continue }
+        let (a, b) = span_of(group, parent)?
+        for row in a..b {
+            if has(children.rows, row) {
+                mark(mut rows, parent)?
+                break
+            }
+        }
+    }
+    DomainRows { id: reader.root, rows: move rows }
+}
+
+priv fn root_vectors(reader: DomainReader, field: u64, eligible: DomainRows)
+    -> VectorColumn from { reader } fails { Rejection } {
+    let column = domain_column(reader, field)?
+    if column.kind != DOMAIN_VECTOR || column.id != reader.root { fail reject("vector_field") }
+    check_rows(reader.root, eligible)?
+    if reader.mask.len != 0 {
+        for i in 0..eligible.rows.words.len() {
+            if (word(reader.mask, 8 * i) & eligible.rows.words[i]) != 0 { fail reject("deleted_match") }
+        }
+    }
+    VectorColumn { rows: column.id.rows, dimension: column.dimension,
+        presence: column.bytes.presence, payload: column.bytes.data }
+}
+
+// Only this call crosses into vector execution. Neither the ranking key nor
+// the ordinal slice can be supplied independently of the validated leaf.
+priv fn scan_root_vectors(mut top: VectorTop, reader: DomainReader, field: u64,
+    eligible: DomainRows) fails { Rejection } {
+    let column = root_vectors(reader, field, eligible)?
+    vector_scan(mut top, column, reader.root.key, reader.seg.ordinals, eligible.rows)?
+}
+
+test "equal-sized bitsets do not transfer across domains, segments or generations" {
+    let id = DomainId { directory: 1, generation: 2, key: 3, stamp: 4, domain: 0, rows: 5 }
+    let keep = DomainRows { id, rows: bits(5) }
+    mark(mut keep.rows, 3)?
+    for i in 0..5 {
+        let other = id
+        if i == 0 { other.domain = 1 }
+        if i == 1 { other.key += 1 }
+        if i == 2 { other.generation += 1 }
+        if i == 3 { other.directory += 1 }
+        if i == 4 { other.stamp += 1 }
+        assert try {
+            intersect_domain(mut keep, DomainRows { id: other, rows: bits(5) })?
+            false
+        } catch { Rejection { reason } => reason == "column_selection" }
+        assert has(keep.rows, 3)
+    }
+    intersect_domain(mut keep, DomainRows { id, rows: bits(5) })?
+    assert !has(keep.rows, 3)
+}
+
+test "only live eligible roots of this pinned reader may enter exact scanning" {
+    let d = read_declaration(r#"{"columns":{"budget":8192,"roots":[{"path":["s"],"kind":"string"},{"path":["v"],"kind":"vector","dimension":2}]}}"#)?
+    let .Some(c) = d.columns else { fail reject("columns") }
+    let config = declaration(d.text, d.distance, d.numeric, d.groups, d.columns)
+    let leaves = domain_builders(c, d.groups)
+    let builders: Vec<GroupBuilder> = []
+    let doc = std.json.Doc.parse(r#"{"properties":{"v":[1,2]}}"#)?
+    let remaining = domain_capacity(c, d.groups)?
+    let capacity = remaining
+    assert add_domain(mut leaves, mut builders, doc.root(), c, d.groups, capacity, mut remaining)?
+    let b = builder()
+    b.ordinals.push_u64_le(27)
+    finish(mut b.geometry)
+    finish(mut b.balls)
+    finish(mut b.envelopes)
+    seal_domains(mut b, config, 2, leaves.view_of())?
+    let data = assemble(b, 27, 0, config, 6)
+    let seg = open_segment(data, false)?
+    let id = DomainId { directory: 1, generation: 2, key: 3, stamp: seg.stamp, domain: 0, rows: 1 }
+    let mask: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let deleted = DomainReader { root: id, seg, mask: mask[0..8] }
+    let live = DomainReader { root: id, seg, mask: mask[0..0] }
+    let query: [f32; 2] = [0.0, 0.0]
+    let top = vector_top(query[0..2], 1)?
+    for i in 0..6 {
+        let invalid = live_roots(live)?
+        if i == 0 { invalid.id.generation += 1 }
+        if i == 1 { invalid.id.domain = 1 }
+        if i == 2 { invalid.rows = bits(0) }
+        if i == 3 { invalid.rows.words[0] = 3 }
+        assert try {
+            if i == 4 { scan_root_vectors(mut top, deleted, 1, invalid)? }
+            else { scan_root_vectors(mut top, live, if i == 5 { 0 } else { 1 }, invalid)? }
+            false
+        } catch { Rejection { .. } => true }
+    }
+    scan_root_vectors(mut top, deleted, 1, live_roots(deleted)?)?
+    assert top.best.len() == 0
+    scan_root_vectors(mut top, live, 1, live_roots(live)?)?
+    let hits = vector_results(move top)
+    assert hits.len() == 1 && hits[0].ordinal == 27 && hits[0].distance == 5.0
+    assert hits[0].segment == 3 && hits[0].row == 0
+}

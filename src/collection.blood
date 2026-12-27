@@ -51,6 +51,10 @@ priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.
     compare: bool, workers: u64) needs { std.sys.Stdio, std.tasks.Tasks }
     fails { Rejection, std.sys.IoError } {
     let fields = property_fields(inv.numeric, inv.groups, inv.columns)?
+    if request.get("nearest") is .Some(_) {
+        nearest(inv, maps, request, fields, compare, workers)?
+        return
+    }
     if request.get("text") is .Some(_) || request.get("range") is .Some(_) ||
         request.get("exists") is .Some(_) || request.get("exact") is .Some(_) ||
         request.get("within") is .Some(_) ||
@@ -64,7 +68,7 @@ priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.
     }
     let spec = parse_query(request, fields, true)?
     let width = search_width(inv, workers, SPATIAL_ROWS)
-    let sets: Vec<Bits> = []
+    let sets: Vec<DomainRows> = []
     let rows: Vec<Vec<u64>> = []
     let total: u64 = 0
     let stats: Vec<Stats> = []
