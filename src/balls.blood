@@ -152,7 +152,9 @@ priv fn check_node(nodes: [u8], n: Node, g: Geometry, runs: [Run]) fails { Rejec
 priv fn check_trees(seg: Segment) fails { Rejection } {
     let g = empty_geometry()
     for row in 0..seg.rows {
-        let (count, _) = geometry_header(mut g, item(seg.geometry, row)?)?
+        let view_row = geometry_view(item(seg.geometry, row)?)?
+        read_rings(mut g, view_row)
+        let count = view_row.count
         let leaves: u64 = 0
         if g.kind == LINE { leaves = (count - 2) / RUN_EDGES + 1 }
         for r in g.rings { leaves += (r.end - r.start - 1) / RUN_EDGES + 1 }

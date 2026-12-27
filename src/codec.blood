@@ -52,11 +52,19 @@ priv fn real(data: [u8], at: u64) -> f64 {
     std.f64.from_bits(std.bytes.load_u64_le(data, at))
 }
 
-priv fn geometry_header(mut g: Geometry, data: [u8]) -> (u64, u64) fails { Rejection } {
+@derive(Copy)
+priv struct GeometryView {
+    data: [u8]
+    kind: u8
+    tag: u8
+    count: u64
+    base: u64
+    stride: u64
+}
+
+priv fn geometry_view(data: [u8]) -> GeometryView from { data } fails { Rejection } {
     if data.len < 10 { fail reject("short_geometry") }
-    g.vertices.clear()
-    g.rings.clear()
-    g.kind = data[0]
+    let kind = data[0]
     let tag = data[1]
     let count = std.bytes.load_u32_le(data, 2).to_u64()
     let nr = std.bytes.load_u32_le(data, 6).to_u64()
@@ -64,9 +72,9 @@ priv fn geometry_header(mut g: Geometry, data: [u8]) -> (u64, u64) fails { Rejec
     if tag > XYZ || data.len != 10 + 4 * nr + stride * count {
         fail reject("geometry_size")
     }
-    if !((g.kind == POINT && count == 1 && nr == 0) ||
-        (g.kind == LINE && count >= 2 && nr == 0) ||
-        (g.kind == AREA && nr > 0)) {
+    if !((kind == POINT && count == 1 && nr == 0) ||
+        (kind == LINE && count >= 2 && nr == 0) ||
+        (kind == AREA && nr > 0)) {
         fail reject("geometry_shape")
     }
     let start: u64 = 0
@@ -77,39 +85,64 @@ priv fn geometry_header(mut g: Geometry, data: [u8]) -> (u64, u64) fails { Rejec
         if end < start + 3 || end > count || (i == 0 && !shell) {
             fail reject("ring_offsets")
         }
-        g.rings.push(Ring { start, end, shell })
         start = end
     }
     if nr > 0 && start != count { fail reject("ring_offsets") }
-    (count, stride)
+    GeometryView { data, kind, tag, count, base: 10 + 4 * nr, stride }
+}
+
+priv fn read_rings(mut g: Geometry, row: GeometryView) {
+    g.vertices.clear()
+    g.rings.clear()
+    g.kind = row.kind
+    let start: u64 = 0
+    let at: u64 = 10
+    while at < row.base {
+        let word = std.bytes.load_u32_le(row.data, at)
+        let end = (word & 0x7fffffff).to_u64()
+        g.rings.push(Ring { start, end, shell: word >= 0x80000000 })
+        start = end
+        at += 4
+    }
+}
+
+priv fn projected(data: [u8], at: u64) -> Position fails { Rejection } {
+    let lon = real(data, at)
+    let lat = real(data, at + 8)
+    let p = V { x: real(data, at + 16), y: real(data, at + 24), z: real(data, at + 32) }
+    if !lon.is_finite() || !lat.is_finite() || lon.abs() > 180.0 || lat.abs() > 90.0 ||
+        !dot(p, p).is_finite() || (dot(p, p) - 1.0).abs() > 1e-14 {
+        fail reject("bad_projection")
+    }
+    Position { lon, lat, p }
+}
+
+priv fn vertex(row: GeometryView, index: u64) -> Position fails { Rejection } {
+    if index >= row.count { fail reject("vertex_index") }
+    let at = row.base + index * row.stride
+    if row.tag == E7 {
+        let x = expand(std.bytes.load_i32_le(row.data, at))
+        let y = expand(std.bytes.load_i32_le(row.data, at + 4))
+        return position(x, y)?
+    }
+    if row.tag == XYZ { return projected(row.data, at)? }
+    position(real(row.data, at), real(row.data, at + 8))?
+}
+
+priv fn read_vertices(mut g: Geometry, row: GeometryView, audit: bool) fails { Rejection } {
+    for i in 0..row.count {
+        let v = vertex(row, i)?
+        if audit && row.tag == XYZ && !equal(v.p, position(v.lon, v.lat)?.p) {
+            fail reject("bad_projection")
+        }
+        g.vertices.push(v)
+    }
 }
 
 priv fn decode_geometry(mut g: Geometry, data: [u8], audit: bool) fails { Rejection } {
-    let (count, stride) = geometry_header(mut g, data)?
-    let tag = data[1]
-    let nr = g.rings.len()
-    for i in 0..count {
-        let at = 10 + 4 * nr + i * stride
-        if tag == E7 {
-            let x = expand(std.bytes.load_i32_le(data, at))
-            let y = expand(std.bytes.load_i32_le(data, at + 4))
-            g.vertices.push(position(x, y)?)
-        } else {
-            let lon = real(data, at)
-            let lat = real(data, at + 8)
-            if tag == XYZ {
-                let p = V { x: real(data, at + 16), y: real(data, at + 24), z: real(data, at + 32) }
-                if !lon.is_finite() || !lat.is_finite() || lon.abs() > 180.0 || lat.abs() > 90.0 ||
-                    !dot(p, p).is_finite() || (dot(p, p) - 1.0).abs() > 1e-14 {
-                    fail reject("bad_projection")
-                }
-                if audit && !equal(p, position(lon, lat)?.p) { fail reject("bad_projection") }
-                g.vertices.push(Position { lon, lat, p })
-            } else {
-                g.vertices.push(position(lon, lat)?)
-            }
-        }
-    }
+    let row = geometry_view(data)?
+    read_rings(mut g, row)
+    read_vertices(mut g, row, audit)?
 }
 
 priv fn envelope(mut out: std.bytes.Bytes, n: std.json.DocNode) {
@@ -225,4 +258,44 @@ test "a finer ordinate selects binary64 for the whole record" {
         decode_geometry(mut read, buf, true)?
         assert read.vertices[0].lon == g.vertices[0].lon
     }
+}
+
+test "a borrowed position agrees with the complete decoder in every codec" {
+    let g = empty_geometry()
+    g.kind = LINE
+    for x in [-180.0f64, -12.1234567, 0.0, 179.0] {
+        g.vertices.push(position(x, 45.0)?)
+    }
+    for tag in [PLAIN, E7, XYZ] {
+        let buf = std.bytes.Bytes.new()
+        encode_geometry(mut buf, g, tag)
+        let row = geometry_view(buf.view_of())?
+        assert row.tag == tag && row.base == 10
+        let decoded = empty_geometry()
+        decode_geometry(mut decoded, buf.view_of(), true)?
+        for i in [3u64, 1, 0, 2] {
+            let v = vertex(row, i)?
+            let expected = g.vertices[i]
+            assert v.lon == expected.lon && v.lat == expected.lat
+            assert equal(v.p, expected.p) && equal(v.p, decoded.vertices[i].p)
+        }
+        assert try {
+            let _ = vertex(row, row.count)?
+            false
+        } catch { Rejection { .. } => true }
+    }
+}
+
+test "a stored unit vector must agree with the coordinates at audit" {
+    let g = empty_geometry()
+    g.kind = POINT
+    g.vertices.push(position(0.0, 0.0)?)
+    let buf = std.bytes.Bytes.new()
+    encode_geometry(mut buf, g, XYZ)
+    buf.put_u64_le(26, (-1.0f64).to_bits())
+    assert vertex(geometry_view(buf.view_of())?, 0)?.p.x == -1.0
+    assert try {
+        decode_geometry(mut g, buf.view_of(), true)?
+        false
+    } catch { Rejection { .. } => true }
 }
