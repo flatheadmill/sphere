@@ -19,6 +19,7 @@ blood lint
 blood build --release -o sphere
 python3 tests/segment.py ./sphere
 python3 tests/lifecycle.py ./sphere
+python3 tests/composition.py ./sphere
 python3 tests/join.py ./sphere
 python3 tests/lexical.py ./sphere
 python3 tests/proximity.py ./sphere
@@ -624,6 +625,74 @@ the inventory. The abandoned files are now unreferenced. Review them
 with `gc` and use `gc apply` to reclaim the space. Never run an older
 writer or collector that does not recognize checkpoints on a directory
 with an unfinished add.
+
+### Composing directories
+
+Build the parts independently. Give every add a different token, even
+in different directories. Use the same declaration in every part.
+Composition copies the finished segments into a new directory without
+rebuilding the indexes. It needs disk space for a full copy. It neither
+removes the inputs nor depends on them once the copy is complete.
+
+Use `db NAME inspect` to get each directory number and generation. For
+example, given two directories created without a settings file:
+
+```sh
+./sphere compose places > prepared.json <<'EOF'
+{
+  "declaration": null,
+  "inputs": [
+    {"path": "north", "directory": 1234, "generation": 2},
+    {"path": "south", "directory": 5678, "generation": 3}
+  ]
+}
+EOF
+./sphere db places.compose audit
+```
+
+Replace the example numbers with the ones from inspection. For a
+configured directory supply the settings object instead of null. Path
+order in a declaration matters. Use at least two distinct directories.
+Each must have a completed add and no checkpoint or deletions, even
+deletions already removed by a merge. An empty add counts as completed.
+The request is limited to 16 MiB.
+
+The input order determines the result order. For example, if the first
+input has 100 records and three rejections, ordinal 1 in the second
+input becomes 101, not 98. The same rule applies to rejected records.
+The segment order and local row numbers within each input stay the same.
+Segment keys belong to the new directory. The original add tokens and
+limits still work for retries.
+
+Reserve both names, `places` and `places.compose`, before starting.
+Neither may exist or be inside an input. Keep the inputs closed to
+writers while choosing generations. Each snapshot is taken separately.
+Once prepared, the stage is an ordinary directory for reading. Do not
+write to it or change either name while publishing.
+
+Check the exit status and save the complete preparation report before
+publishing. It gives the input identities, offsets, segment and log key
+translations, record counts and combined segment and log bytes. Keep
+its unsigned 64-bit integers exact. Use the top-level `directory` and
+`checksum` from that report, not the input numbers, to publish:
+
+```sh
+python3 -c 'import json; r=json.load(open("prepared.json")); print(json.dumps(
+    {k: r[k] for k in ("directory", "checksum")}))' > identity.json
+./sphere publish places < identity.json
+```
+
+If publication fails, repeat **publish** with the same identity. It
+checks the inventory and opens its files. If the rename succeeded it
+syncs the parent directory and confirms the same result. Otherwise it
+can still publish the prepared stage. It does not need the inputs. Do
+not start a writer on the result until publication is confirmed.
+
+If both names exist, neither exists, or the identity differs, stop and
+check the two paths. A failed preparation can leave a partial stage.
+Do not publish a stage without a successful preparation report. A
+second composition will not overwrite it. Inspect the failed attempt
+and account for its disk space before trying another build.
 
 ### Publication and recovery
 

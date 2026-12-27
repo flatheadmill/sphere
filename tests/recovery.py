@@ -129,6 +129,79 @@ def crash(op, phase):
     print(op[0], phase, "new" if published else "old", "unreferenced", orphaned)
 
 
+def composition():
+    inputs = []
+    for name in ("first-worker", "second-worker"):
+        finish(launch(("init", name)))
+        finish(launch(("db", name, "add", "input", name, "2")))
+        inv = finish(launch(("db", name, "inspect")))
+        inputs.append(dict(path=name, directory=inv["directory"], generation=inv["generation"]))
+    req = dict(declaration=None, inputs=inputs)
+
+    def prepare(name):
+        report = finish(launch(("compose", name), req))
+        return {k: report[k] for k in ("directory", "checksum")}
+
+    def check_ready(name, key):
+        assert finish(launch(("publish", name), key)) == key
+        assert finish(launch(("db", name, "audit")))["live"] == 8
+        assert not (work / (name + ".compose")).exists()
+
+    for phase in ("mapped", "created", "written", "synced", "before_rename", "after_rename"):
+        name = "copy-" + phase
+        with paused(phase, "compose", name, payload=req) as p:
+            kill(p)
+        assert not (work / name).exists()
+        if phase != "mapped":
+            assert (work / (name + ".compose")).is_dir()
+            finish(launch(("compose", name), req), ok=False)
+        finish(launch(("publish", name), dict(directory=0, checksum=0)), ok=False)
+
+    for flag, phase in (("SHORT_WRITE", "created"), ("FAIL_SYNC", "synced"),
+                        ("FAIL_SYNC", "after_rename"), ("FAIL_SYNC", "published")):
+        name = "fault-" + phase
+        with paused(phase, "compose", name, payload=req) as p:
+            (work / flag).touch()
+        finish(p, ok=False)
+        (work / flag).unlink()
+        assert not (work / name).exists()
+
+    for phase in ("before_init", "after_init"):
+        name = "publish-" + phase
+        key = prepare(name)
+        with paused(phase, "publish", name, payload=key) as p:
+            kill(p)
+        assert (work / name).exists() == (phase == "after_init")
+        check_ready(name, key)
+
+    name = "uncertain-publication"
+    key = prepare(name)
+    with paused("after_init", "publish", name, payload=key) as p:
+        (work / "FAIL_SYNC").touch()
+    assert b"publication_uncertain" in finish(p, ok=False)
+    assert b"publication_uncertain" in finish(launch(("publish", name), key), ok=False)
+    (work / "FAIL_SYNC").unlink()
+    check_ready(name, key)
+
+    name = "competing-publisher"
+    key = prepare(name)
+    with paused("before_init", "publish", name, payload=key) as p:
+        winner = finish(launch(("init", name)))
+    finish(p, ok=False)
+    finish(launch(("publish", name), key), ok=False)
+    assert finish(launch(("db", name, "inspect"))) == winner
+
+    # Once the reader pins are released, publication in a worker
+    # cannot change the generation selected for the copy.
+    name = "pinned"
+    with paused("mapped", "compose", name, payload=req) as p:
+        finish(launch(("db", "second-worker", "add", "input", "later")))
+        (work / "first-worker").rename(work / "hidden")
+    report = finish(p)
+    check_ready(name, {k: report[k] for k in ("directory", "checksum")})
+    print("composition recovery checks passed")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "workspace"
     build()
@@ -136,6 +209,7 @@ with tempfile.TemporaryDirectory() as tmp:
         b'\x1e{"type":"Feature","properties":null,'
         b'"geometry":{"type":"Point","coordinates":[1,2]}}\n' * 4
     )
+    composition()
     for phase in ["created", "before_init", "after_init"]:
         directory = "init-" + phase
         with paused(phase, "init", directory) as p:

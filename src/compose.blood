@@ -1,0 +1,394 @@
+namespace sphere
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Source {
+    path: str
+    directory: u64
+    generation: u64
+}
+
+priv struct Worker {
+    inventory: Inventory
+    checksum: u64
+}
+
+@derive(std.Json, Copy)
+priv struct KeyChange {
+    source: u64
+    target: u64
+}
+
+@derive(std.Json)
+priv struct Contribution {
+    directory: u64
+    generation: u64
+    checksum: u64
+    offset: u64
+    records: u64
+    segments: Vec<KeyChange>
+    logs: Vec<KeyChange>
+}
+
+@derive(std.Json)
+priv struct Composition {
+    directory: u64
+    generation: u64
+    checksum: u64
+    serial: u64
+    segments: u64
+    bytes: u64
+    records: u64
+    live: u64
+    rejected: u64
+    inputs: Vec<Contribution>
+}
+
+priv fn compose_request(bytes: [u8]) -> (DirectoryConfig, Vec<Source>) fails { Rejection } {
+    let doc = std.json.Doc.new()
+    parse(mut doc, bytes)?
+    let n = doc.root()
+    unique_keys(n)?
+    let .Some(d) = n.get("declaration") else { fail reject("compose_declaration") }
+    let .Some(list) = n.get("inputs") else { fail reject("compose_inputs") }
+    if n.len() != 2 || !list.is_array() || list.len() < 2 { fail reject("compose_inputs") }
+    let config = if d.is_null() {
+        DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None }
+    } else { read_declaration(d.raw_bytes())? }
+    if config.text is .Some(_) { require_analyzer()? }
+    let inputs: Vec<Source> = std.json.decode_bytes(list.raw_bytes()) catch {
+        std.json.Bad { .. } => fail reject("compose_inputs")
+    }
+    (move config, move inputs)
+}
+
+priv fn check_source(inv: Inventory, config: str, mut tokens: Map<str, bool>) fails { Rejection } {
+    if inv.receipts.len() == 0 { fail reject("compose_empty") }
+    if declaration(inv.text, inv.distance, inv.numeric, inv.groups) != config {
+        fail reject("compose_declaration")
+    }
+    let count = inv.records
+    for r in inv.receipts {
+        if r.token.len() > 256 || r.batch == 0 || r.batch > 0xffffffff || r.budget == 0 ||
+            r.records > r.bytes || (r.records == 0) != (r.bytes == 0) {
+            fail reject("inventory_receipt")
+        }
+        if tokens.contains(r.token) { fail reject("compose_token") }
+        tokens.insert(r.token.clone(), true)
+        count -= r.rejected
+    }
+    // A merge can remove deleted rows and their mask, but not their
+    // positions in the original input.
+    if count != inv.live { fail reject("compose_deletions") }
+    for e in inv.entries {
+        if e.deleted != 0 { fail reject("compose_deletions") }
+    }
+}
+
+// A spelling of a path is not a directory identity. In particular,
+// the parent of the destination may be a link into a source.
+priv fn ancestors(dest: str) -> Vec<std.sys.FileId> needs { std.sys.Fs }
+    fails { Rejection, std.sys.IoError } {
+    let path = std.sys.Fs.resolve(dest)?
+    let ids: Vec<std.sys.FileId> = []
+    while !std.path.is_root(path) {
+        path = std.path.parent(path) catch { _ => fail reject("compose_path") }
+        let .Some(id) = std.sys.Fs.stat(path)?.file_id() else { fail reject("compose_path") }
+        ids.push(id)
+    }
+    move ids
+}
+
+// Each worker names a completed generation. Pin its files together,
+// not the contents of a directory listing or the last worker to finish.
+priv fn compose_sources(inputs: Vec<Source>, config: str, dest: str, mut maps: Vec<std.ReadMap>)
+    -> Vec<Worker> needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError } {
+    let tokens: Map<str, bool> = Map.new()
+    let seen: Map<u64, bool> = Map.new()
+    let sources: Vec<Worker> = []
+    let parents = ancestors(dest)?
+    let total = 0u64
+    for input in inputs {
+        if seen.contains(input.directory) { fail reject("compose_duplicate") }
+        seen.insert(input.directory, true)
+        let dir = directory_path(input.path)?
+        let .Some(id) = std.sys.Fs.stat(std.sys.Fs.resolve(dir)?)?.file_id()
+            else { fail reject("compose_source") }
+        for parent in parents {
+            if parent == id { fail reject("compose_path") }
+        }
+        if std.sys.Fs.stat("$dir/.readers.lock")?.kind != .File ||
+            std.sys.Fs.stat("$dir/CURRENT")?.kind != .File {
+            fail reject("compose_source")
+        }
+        let pin = std.sys.Fs.lock_path("$dir/readers", .Shared)?
+        defer std.sys.Fs.Lock.release(move pin)
+        let (inv, checksum) = read_inventory(dir)?
+        if inv.directory != input.directory || inv.generation != input.generation {
+            fail reject("compose_generation")
+        }
+        if std.sys.Fs.exists("$dir/ADD")? { fail reject("add_active") }
+        check_source(inv, config, mut tokens)?
+        if inv.records > std.u64.MAX - total { fail reject("ordinal_exhausted") }
+        total += inv.records
+        audit_maps(dir, inv, mut maps)?
+        sources.push(Worker { inventory: move inv, checksum })
+    }
+    move sources
+}
+
+// The gaps between consecutive stored ordinals must be precisely the
+// rejections, in receipt order. An entry may span several receipts and
+// an entire receipt may have no entry.
+priv struct Gaps {
+    receipt: u64
+    map: u64
+    at: u64
+    lines: u64
+    body: std.bytes.Bytes
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Rejected {
+    ordinal: u64
+    reason: str
+}
+
+priv fn rejection_line(data: [u8], ordinal: u64, offset: u64) -> str fails { Rejection } {
+    let row: Rejected = std.json.decode_bytes(data) catch {
+        std.json.Bad { .. } => fail reject("compose_log")
+    }
+    if row.ordinal != ordinal || row.reason.is_empty() ||
+        std.bytes.cmp(std.json.encode(row), data) != .Equal {
+        fail reject("compose_log")
+    }
+    row.ordinal += offset
+    std.json.encode(row)
+}
+
+priv fn copy_gap(dir: str, mut target: Inventory, mut maps: Vec<std.ReadMap>,
+    mut gaps: Gaps, ordinal: u64) needs { std.sys.Fs, Events }
+    fails { Rejection, std.sys.IoError, std.os.Errno } {
+    while gaps.receipt < target.receipts.len() && target.receipts[gaps.receipt].rejected == 0 {
+        gaps.receipt += 1
+    }
+    if gaps.receipt == target.receipts.len() { fail reject("compose_gap") }
+    let r = target.receipts[gaps.receipt]
+    let rejected = r.rejected
+    let n = ordinal + target.records
+    if n <= r.base || n > r.base + r.records { fail reject("compose_gap") }
+    let data = maps[gaps.map].view_of()
+    if gaps.lines == 0 {
+        validate_log(r.log, data, true)?
+        gaps.at = 16
+        gaps.body.clear()
+        gaps.body.push_str("SPHREJ01")
+        gaps.body.push_u64_le(reserve_name(dir, mut target)?)
+    }
+    let end = std.bytes.find_byte(data, gaps.at, data.len - 8, 10)
+    if end == data.len - 8 { fail reject("compose_log") }
+    gaps.body.push_str(rejection_line(data[gaps.at..end], ordinal, target.records)?)
+    gaps.body.push_byte(10)
+    gaps.at = end + 1
+    gaps.lines += 1
+    if gaps.lines == rejected {
+        if gaps.at != data.len - 8 { fail reject("compose_log") }
+        let stamp = std.hash.xxh64(gaps.body.view_of(), 0)
+        gaps.body.push_u64_le(stamp)
+        let key = word(gaps.body, 8)
+        write_new(filename(dir, target.directory, key), gaps.body.view_of())?
+        target.receipts[gaps.receipt].log = Artifact { key, stamp, bytes: gaps.body.len() }
+        gaps.lines = 0
+        gaps.receipt += 1
+        std.ReadMap.close(next_map(mut maps, mut gaps.map))?
+    }
+}
+
+// The position of a posting in a segment has not changed. Only the
+// source positions and the checksums that cover them need new bytes.
+priv fn copy_segment(dir: str, mut target: Inventory, seg: Segment, data: [u8],
+    ordinals: std.bytes.Bytes) -> Artifact needs { std.sys.Fs, Events }
+    fails { Rejection, std.sys.IoError } {
+    let n = section_count(seg.version)
+    let size = header_len(n)
+    let h = std.bytes.Bytes.new()
+    h.push_bytes(data[0..size - 8])
+    h.put_u64_le(32, target.records + seg.records)
+    h.put_u64_le(64 + 8 * n, std.hash.xxh64(ordinals.view_of(), 0))
+    let stamp = std.hash.xxh64(h.view_of(), 0)
+    h.push_u64_le(stamp)
+    let key = reserve_name(dir, mut target)?
+    let rest = data[size + ordinals.len()..data.len]
+    write_parts(filename(dir, target.directory, key), h.view_of(), [ordinals.view_of(), rest])?
+    Artifact { key, bytes: data.len, stamp }
+}
+
+priv fn copy_source(dir: str, mut target: Inventory, worker: Worker, config: str,
+    mut maps: Vec<std.ReadMap>, mut at: u64) -> Contribution needs { std.sys.Fs, Events }
+    fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let source = worker.inventory
+    let offset = target.records
+    let first = target.receipts.len()
+    let gaps = Gaps {
+        receipt: first, map: at, at: 0, lines: 0, body: std.bytes.Bytes.new()
+    }
+    for r in source.receipts {
+        if r.rejected > 0 { at += 1 }
+        target.receipts.push(Receipt {
+            token: r.token.clone(), bytes: r.bytes, digest: r.digest, batch: r.batch,
+            budget: r.budget, base: r.base + offset, records: r.records, points: r.points,
+            lines: r.lines, areas: r.areas, rejected: r.rejected, log: r.log
+        })
+    }
+    let log_end = at
+    let segments: Vec<KeyChange> = []
+    let prev = 0u64
+    for e in source.entries {
+        let file = next_map(mut maps, mut at)
+        defer std.ReadMap.close(move file)?
+        let data = file.view_of()
+        let seg = open_entry(source, e, data, config, true)?
+        check_anchors(seg)?
+        let ordinals = std.bytes.Bytes.with_capacity(seg.ordinals.len)
+        for row in 0..seg.rows {
+            let ordinal = word(seg.ordinals, 8 * row)
+            if ordinal <= prev || ordinal <= e.base || ordinal > e.end {
+                fail reject("ordinal")
+            }
+            while prev + 1 < ordinal {
+                prev += 1
+                copy_gap(dir, mut target, mut maps, mut gaps, prev)?
+            }
+            ordinals.push_u64_le(offset + ordinal)
+            prev = ordinal
+        }
+        let artifact = copy_segment(dir, mut target, seg, data, ordinals)?
+        target.entries.push(Entry {
+            file: artifact, mask: absent(), base: e.base + offset, end: e.end + offset,
+            rows: e.rows, deleted: 0
+        })
+        segments.push(KeyChange { source: e.file.key, target: artifact.key })
+    }
+    while prev < source.records {
+        prev += 1
+        copy_gap(dir, mut target, mut maps, mut gaps, prev)?
+    }
+    if gaps.map != log_end { fail reject("compose_gap") }
+    let logs: Vec<KeyChange> = []
+    for i in 0..source.receipts.len() {
+        let key = source.receipts[i].log.key
+        if key != 0 {
+            logs.push(KeyChange { source: key, target: target.receipts[first + i].log.key })
+        }
+    }
+    target.records += source.records
+    target.live += source.live
+    Contribution {
+        directory: source.directory, generation: source.generation,
+        checksum: worker.checksum, offset, records: source.records, segments: move segments,
+        logs: move logs
+    }
+}
+
+// The caller has saved the identity of the prepared inventory. The
+// rename may already have succeeded even if the caller saw an error.
+priv fn publish_composition(dir: str, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Stdio, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let doc = std.json.Doc.new()
+    parse(mut doc, bytes)?
+    let n = doc.root()
+    unique_keys(n)?
+    let .Some(id) = n.get("directory") else { fail reject("compose_identity") }
+    let .Some(sum) = n.get("checksum") else { fail reject("compose_identity") }
+    let stage = "$dir.compose"
+    let visible = std.sys.Fs.exists(dir)?
+    if visible == std.sys.Fs.exists(stage)? { fail reject("compose_paths") }
+    let path = if visible { dir.clone() } else { stage.clone() }
+    if n.len() != 2 || std.sys.Fs.stat(path)?.kind != .Dir ||
+        std.sys.Fs.stat("$path/.writer.lock")?.kind != .File ||
+        std.sys.Fs.stat("$path/.readers.lock")?.kind != .File {
+        fail reject("compose_identity")
+    }
+    let writer = std.sys.Fs.lock_path("$path/writer")?
+    defer std.sys.Fs.Lock.release(move writer)
+    // A competing publisher may have moved the directory while we
+    // waited for its lock. The caller can repeat the same request.
+    if visible != std.sys.Fs.exists(dir)? || visible == std.sys.Fs.exists(stage)? {
+        fail reject("compose_paths")
+    }
+    if !std.sys.Fs.exists("$path/CURRENT")? || std.sys.Fs.stat("$path/CURRENT")?.kind != .File {
+        fail reject("compose_inventory")
+    }
+    let (inv, checksum) = read_inventory(path)?
+    if id.as_u64() != .Some(inv.directory) || sum.as_u64() != .Some(checksum) ||
+        inv.generation != 1 || inv.receipts.len() < 2 || std.sys.Fs.exists("$path/ADD")? {
+        fail reject("compose_identity")
+    }
+    let maps: Vec<std.ReadMap> = []
+    defer close_maps(move maps)
+    inventory_maps(path, inv, mut maps)?
+    if !visible {
+        // CURRENT and the two locks are the only other files in a new
+        // stage. Do not publish leftovers from an interrupted writer.
+        let files = 3 + inv.entries.len()
+        for r in inv.receipts {
+            if r.rejected > 0 { files += 1 }
+        }
+        if std.sys.Fs.list(path)?.len() != files { fail reject("compose_files") }
+    }
+    if visible {
+        settle("$dir/..") catch { std.sys.IoError { .. } => fail reject("publication_uncertain") }
+    } else {
+        let pin = std.sys.Fs.lock_path("$path/readers")?
+        defer std.sys.Fs.Lock.release(move pin)
+        install_directory(path, dir)?
+    }
+    let nonce = inv.directory
+    std.sys.Stdio.write_out("{\"directory\":$nonce,\"checksum\":$checksum}\n")?
+}
+
+priv fn compose(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
+    fails { Rejection, std.sys.IoError, std.os.Errno } {
+    if args.len() != 2 { fail reject("usage") }
+    let dir = directory_path(args[1])?
+    let bytes = std.sys.Stdio.read_all_bytes(16777216)?
+    if args[0] == "publish" {
+        publish_composition(dir, bytes)?
+        return
+    }
+    let stage = "$dir.compose"
+    if std.sys.Fs.exists(dir)? { fail reject("directory_exists") }
+    if std.sys.Fs.exists(stage)? { fail reject("compose_stage") }
+    let (config, inputs) = compose_request(bytes)?
+    let expected = declaration(config.text, config.distance, config.numeric, config.groups)
+    let maps: Vec<std.ReadMap> = []
+    defer close_maps(move maps)
+    let sources = compose_sources(inputs, expected, dir, mut maps)?
+    Events.phase("mapped")?
+    let (_, nonce) = std.sys.Fs.temp_seed(dir)
+    create_stage(stage)?
+    let writer = std.sys.Fs.lock_path("$stage/writer")?
+    defer std.sys.Fs.Lock.release(move writer)
+    if std.sys.Fs.exists(dir)? { fail reject("directory_exists") }
+    let inv = empty_inventory(nonce, move config)
+    let at = 0u64
+    let parts: Vec<Contribution> = []
+    for source in sources {
+        parts.push(copy_source(stage, mut inv, source, expected, mut maps, mut at)?)
+    }
+    publish(stage, mut inv)?
+    settle("$stage/..")?
+    let (saved, checksum) = read_inventory(stage)?
+    if std.json.encode(saved) != std.json.encode(inv) { fail reject("compose_inventory") }
+    let size = 0u64
+    for e in inv.entries { size += e.file.bytes }
+    for r in inv.receipts { size += r.log.bytes }
+    let report = Composition {
+        directory: nonce, generation: inv.generation, checksum, serial: inv.serial,
+        segments: inv.entries.len(), bytes: size, records: inv.records, live: inv.live,
+        rejected: inv.records - inv.live, inputs: move parts
+    }
+    std.sys.Stdio.write_out(std.json.encode(report))?
+    std.sys.Stdio.write_out("\n")?
+}

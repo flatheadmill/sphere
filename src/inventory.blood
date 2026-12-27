@@ -155,9 +155,8 @@ priv fn empty_inventory(nonce: u64, move config: DirectoryConfig) -> Inventory {
 
 // Never expose a directory without a root. A competing initializer
 // cannot rename over the nonempty directory once it is published.
-priv fn install_directory(stage: str, dir: str, mut inv: Inventory)
+priv fn install_directory(stage: str, dir: str)
     needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError } {
-    publish(stage, mut inv)?
     Events.phase("before_init")?
     if std.sys.Fs.exists(dir)? { fail reject("directory_exists") }
     std.sys.Fs.rename(stage, dir)?
@@ -173,7 +172,8 @@ priv fn initialize(path: str, move config: DirectoryConfig) needs { std.sys.Fs, 
     let stage = "$dir.init.$nonce"
     create_stage(stage)?
     let inv = empty_inventory(nonce, move config)
-    install_directory(stage, dir, mut inv)?
+    publish(stage, mut inv)?
+    install_directory(stage, dir)?
     describe(inv)?
 }
 
@@ -233,7 +233,8 @@ priv fn validate(inv: Inventory) fails { Rejection } {
     if inv.live != live { fail reject("inventory_live") }
 }
 
-priv fn current(dir: str) -> Inventory needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
+priv fn read_inventory(dir: str) -> (Inventory, u64) needs { std.sys.Fs }
+    fails { Rejection, std.sys.IoError } {
     let raw = std.sys.Fs.read("$dir/CURRENT")?
     let bytes = raw.view_of()
     if bytes.len < 16 || word(bytes, 8) != std.hash.xxh64(bytes[16..bytes.len], 0) {
@@ -244,7 +245,12 @@ priv fn current(dir: str) -> Inventory needs { std.sys.Fs } fails { Rejection, s
     }
     if std.bytes.cmp(bytes[0..8], inventory_format(inv)) != .Equal { fail reject("inventory_config") }
     validate(inv)?
-    inv
+    (move inv, word(bytes, 8))
+}
+
+priv fn current(dir: str) -> Inventory needs { std.sys.Fs } fails { Rejection, std.sys.IoError } {
+    let (inv, _) = read_inventory(dir)?
+    move inv
 }
 
 priv fn close_maps(move maps: Vec<std.ReadMap>) {
