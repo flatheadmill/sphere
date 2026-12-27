@@ -1,0 +1,73 @@
+namespace sphere
+
+@derive(Copy)
+priv struct VectorHit {
+    distance: f64
+    ordinal: u64
+    segment: u64
+    row: u64
+}
+
+// Source ordinal is unique within the pinned directory. Physical addresses
+// locate a hit but play no part in its rank, even after compaction.
+impl std.Ord for VectorHit {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.distance == b.distance { a.ordinal.cmp(b.ordinal) }
+        else { a.distance.cmp(b.distance) }
+    }
+
+    fn unordered(a: Self) -> bool { a.distance.is_nan() }
+}
+
+priv struct VectorTop {
+    query: [f32]
+    k: u64
+    best: std.BinaryHeap<VectorHit>
+}
+
+// The query lives through all segment scans. Grow the heap only as hits
+// arrive, so even an untrusted k of u64.MAX costs O(min(k, eligible hits)).
+priv fn vector_top(query: [f32], k: u64) -> VectorTop from { query } fails { Rejection } {
+    let _ = vector_stride(query.len)?
+    for x in query {
+        if !x.is_finite() { fail reject("vector_nonfinite") }
+    }
+    VectorTop { query, k, best: std.BinaryHeap.new() }
+}
+
+// The caller binds the validated leaf, ordinal view and live, filtered
+// root selection to the same field, segment and snapshot. Equal lengths
+// alone cannot establish that binding. Stream each segment into one heap.
+priv fn vector_scan(mut top: VectorTop, column: VectorColumn, segment: u64,
+    ordinals: [u8], eligible: Bits) fails { Rejection } {
+    if top.query.len != column.dimension { fail reject("vector_dimension") }
+    let rows = column.rows
+    if ordinals.len != rows * 8 || eligible.size != rows ||
+        eligible.words.len() != (rows + 63) / 64 ||
+        (rows % 64 != 0 && eligible.words[rows / 64] >> (rows % 64) != 0) {
+        fail reject("vector_selection")
+    }
+    if top.k == 0 { return }
+    for i in 0..eligible.words.len() {
+        let pending = eligible.words[i]
+        while pending != 0 {
+            let row = 64 * i + pending.trailing_zeros()
+            pending = pending & (pending - 1)
+            let .Some(data) = vector_row(column, row)? else { continue }
+            let hit = VectorHit {
+                distance: vector_distance(data, top.query)
+                ordinal: word(ordinals, row * 8)
+                segment, row
+            }
+            if top.best.len() < top.k {
+                top.best.push(hit)
+            } else if top.best.peek_cloned() is .Some(worst) {
+                if hit.cmp(worst) == .Less { let _ = top.best.replace_top(hit) }
+            }
+        }
+    }
+}
+
+priv fn vector_results(move top: VectorTop) -> Vec<VectorHit> {
+    top.best.into_sorted_vec()
+}
