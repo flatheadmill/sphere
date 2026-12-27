@@ -140,3 +140,59 @@ test "domain vector checks query and selection shape even when k is zero" {
         assert top.best.len() == 0
     }
 }
+// Reference calculated by sorting integer pairs in Python, before conversion:
+// x(n,j) = (n*(2*j+3)+j*j) % 31; rank by (sum((x-15)**2), n).
+// Divide coordinates by eight: every squared distance is now exact in 64ths.
+// The period of 31 forces ties across segments, including the kth boundary.
+test "domain vector replaces a full heap across three segments with tied cutoffs" {
+    let q = [1.875f32, 1.875, 1.875, 1.875, 1.875, 1.875, 1.875, 1.875]
+    let dense = vector_top(q, 17)?
+    let sparse = vector_top(q, 17)?
+    let base = 9007199254740993u64
+    for part in [2u64, 1, 0] {
+        let p = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let ordinals = std.bytes.Bytes.new()
+        let allowed = bits(129)
+        let edges = bits(129)
+        for row in 0..129 {
+            let n = part * 129 + row
+            ordinals.push_u64_le(base + n)
+            if n % 11 == 0 {
+                vector_append(mut p, mut b, 8, .None)?
+            } else {
+                let v: Vec<f32> = []
+                for j in 0..8 {
+                    let x = (n * (2 * j + 3) + j * j) % 31
+                    v.push(x.to_f32() / 8.0)
+                }
+                vector_append(mut p, mut b, 8, .Some(move v))?
+            }
+            if n % 7 == 0 { continue }
+            mark(mut allowed, row)?
+            if n % 64 <= 1 || n % 64 == 63 { mark(mut edges, row)? }
+        }
+        let c = vector_column(129, 8, p, b)?
+        vector_scan(mut dense, c, part, ordinals, allowed)?
+        vector_scan(mut sparse, c, part, ordinals, edges)?
+    }
+    // 301 qualify. The 18th (383) ties the 17th on distance.
+    let hits = vector_results(move dense)
+    let ids = [59u64, 90, 152, 183, 214, 276, 307, 338, 369, 73, 104, 135, 166, 197, 228, 290, 321]
+    assert hits.len() == 17
+    for i in 0..hits.len() {
+        assert hits[i].ordinal == base + ids[i]
+        assert hits[i].segment == ids[i] / 129 && hits[i].row == ids[i] % 129
+        let units = if i < 9 { 308.0 } else { 309.0 }
+        assert hits[i].distance * 64.0 == units
+    }
+    // Same vectors, but only 16 qualify. Keep all of them.
+    let few = vector_results(move sparse)
+    let rows = [321u64, 383, 129, 191, 257, 65, 127, 64, 193, 255, 1, 128, 192, 256, 384, 320]
+    let scores = [309u64, 309, 473, 473, 473, 495, 495, 496, 507, 507, 604, 663, 793, 855, 1054, 1128]
+    assert few.len() == 16
+    for i in 0..few.len() {
+        assert few[i].ordinal == base + rows[i]
+        assert few[i].distance * 64.0 == scores[i].to_f64()
+    }
+}
