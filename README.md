@@ -413,7 +413,7 @@ enter the ranking. The response has `generation` and up to `k` `matches`,
 each with `distance`, `ordinal`, `segment` and `row`. Order is ascending
 squared Euclidean distance, then source ordinal, across the whole directory.
 There is no normalization or graph. Stored and query vectors must match
-the declared dimension (1–65,536). Sphere rounds JSON numbers directly
+the declared dimension (1 to 65,536). Sphere rounds JSON numbers directly
 to finite binary32, nearest with ties to even. It widens both operands
 to binary64 before subtraction and accumulates in coordinate order with
 separate rounding for subtraction, squaring and addition.
@@ -421,10 +421,10 @@ separate rounding for subtraction, squaring and addition.
 `columns.budget` is an additional deterministic batch charge, not a limit
 on RSS, input, dictionaries or merge. Reserve 2,048 bytes plus 1,024 per
 root or child field. Charge 64 per feature, another 24 if grouped, 64 per
-observation, and `64 + 6 × (9 + value_bytes)` per scalar slot. Use zero
+observation, and `64 + 6 * (9 + value_bytes)` per scalar slot. Use zero
 value bytes for omission, decoded UTF-8 length for strings and the raw
 number literal length **plus 10** for decimals. Each vector slot costs
-`6 × (1 + 4 × dimension)`, even when missing. Init rejects a budget below
+`6 * (1 + 4 * dimension)`, even when missing. Init rejects a budget below
 the fixed charge. A feature too large for a fresh batch gets `column_budget`;
 one that fits only a fresh batch starts it at the same source ordinal.
 

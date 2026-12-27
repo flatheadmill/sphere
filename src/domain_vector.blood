@@ -116,7 +116,7 @@ priv fn vector_copy(mut presence: std.bytes.Bytes, mut payload: std.bytes.Bytes,
 // The caller has checked both extents and finiteness. Even the difference
 // between the two finite binary32 extremes must be formed in binary64.
 // Accumulate in ascending coordinate order with separately rounded subtract,
-// square and add; reassociation or fused arithmetic changes this exact oracle.
+// square and add; reassociation or fused arithmetic changes this exact reference.
 priv fn vector_distance(data: [u8], query: [f32]) -> f64 {
     let sum = 0.0
     for i in 0..query.len {

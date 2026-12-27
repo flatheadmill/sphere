@@ -70,7 +70,7 @@ priv fn column_range(column: DomainColumn, bounds: Interval) -> DomainRows fails
 
 // Compare whole live row identities, not cardinalities. The regular
 // selector continues to collect the reference posting counters.
-priv fn witnessed(id: DomainId, move selected: DomainRows, expected: Bits)
+priv fn check_membership_identity(id: DomainId, move selected: DomainRows, expected: Bits)
     -> DomainRows fails { Rejection } {
     check_rows(id, selected)?
     if selected.rows.size != expected.size { fail reject("column_selection") }
@@ -139,7 +139,7 @@ priv fn property_rows(reader: DomainReader, plan: Selector, mut stats: Selection
     if plan.exact.len() > 0 {
         let posted = exact_rows(seg, mask, plan.exact.view_of(), mut stats.exact)?
         if plan.bindings.len() != 0 {
-            keep = witnessed(id, column_exacts(reader, plan)?, posted)?
+            keep = check_membership_identity(id, column_exacts(reader, plan)?, posted)?
         } else {
             keep.rows = move posted
         }
@@ -152,7 +152,7 @@ priv fn property_rows(reader: DomainReader, plan: Selector, mut stats: Selection
         if binding_for(plan.bindings.view_of(), bounds.start) is .Some((field, _)) {
             let selected = live_roots(reader)?
             intersect_domain(mut selected, column_range(domain_column(reader, field)?, bounds)?)?
-            add_condition(mut keep, witnessed(id, move selected, posted)?)?
+            add_condition(mut keep, check_membership_identity(id, move selected, posted)?)?
         } else {
             add_condition(mut keep, DomainRows { id, rows: move posted })?
         }
@@ -163,7 +163,7 @@ priv fn property_rows(reader: DomainReader, plan: Selector, mut stats: Selection
         stats.scopes[j].ns += std.perf.now_ns() - start
         if seg.version == 6 {
             let selected = column_scope(reader, plan.scopes[j])?
-            add_condition(mut keep, witnessed(id, move selected, posted)?)?
+            add_condition(mut keep, check_membership_identity(id, move selected, posted)?)?
         } else {
             add_condition(mut keep, DomainRows { id, rows: move posted })?
         }
@@ -178,7 +178,7 @@ test "equal counts cannot hide a column and posting membership disagreement" {
     mark(mut selected.rows, 0)?
     mark(mut expected, 1)?
     assert try {
-        let _ = witnessed(id, move selected, expected)?
+        let _ = check_membership_identity(id, move selected, expected)?
         false
     } catch { Rejection { reason } => reason == "column_membership" }
 }
