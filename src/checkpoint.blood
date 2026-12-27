@@ -85,6 +85,7 @@ priv fn completed(inv: Inventory, c: Checkpoint) -> bool fails { Rejection } {
         return true
     }
     if inv.records != r.base || c.serial <= inv.serial { fail reject("checkpoint_base") }
+    if r.column_budget != inv.column_budget { fail reject("checkpoint_policy") }
     for old in inv.receipts {
         if old.token == r.token { fail reject("checkpoint_token") }
     }
@@ -140,6 +141,7 @@ priv struct Progress {
     token: str
     batch: u64
     budget: u64
+    @std.Json(default: true, omit_empty: true) column_budget: Option<u64>
     bytes: u64
     offset: u64
     records: u64
@@ -161,7 +163,7 @@ priv fn status(dir: str) needs { std.sys.Fs, std.sys.Stdio }
         if pending is .Some(c) && !completed(inv, c)? {
             let r = c.receipt
             active = std.json.encode(Progress {
-                token: r.token.clone(), batch: r.batch, budget: r.budget,
+                token: r.token.clone(), batch: r.batch, budget: r.budget, column_budget: r.column_budget,
                 bytes: r.bytes, offset: c.offset, records: r.records,
                 rejected: r.rejected, segments: c.entries.len()
             })
@@ -169,4 +171,33 @@ priv fn status(dir: str) needs { std.sys.Fs, std.sys.Stdio }
         std.sys.Stdio.write_out("{\"generation\":$generation,\"active\":$active}\n")?
         return
     }
+}
+
+test "the local column budget must match an active checkpoint, not historical imports" {
+    let settings = read_settings(r#"{"columns":{"budget":5000,"roots":[{"path":["s"],"kind":"string"}]}}"#)?
+    let inv = empty_inventory(1, move settings)
+    inv.generation = 1
+    inv.serial = 1
+    let receipt = Receipt {
+        token: "batch", bytes: 80, digest: 0, batch: 1, budget: 1024,
+        column_budget: inv.column_budget, base: 0, records: 0, points: 0,
+        lines: 0, areas: 0, rejected: 0, log: absent()
+    }
+    let c = Checkpoint {
+        directory: 1, generation: 1, serial: 2, offset: 0, prefix: 0,
+        receipt: move receipt, entries: []
+    }
+    assert !completed(inv, c)?
+    c.receipt.column_budget = .Some(6000)
+    assert try {
+        let _ = completed(inv, c)?
+        false
+    } catch { Rejection { reason } => reason == "checkpoint_policy" }
+    inv.receipts.push(move c.receipt)
+    validate(inv)?
+    inv.receipts[0].column_budget = .None
+    assert try {
+        validate(inv)?
+        false
+    } catch { Rejection { reason } => reason == "column_budget" }
 }

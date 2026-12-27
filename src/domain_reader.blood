@@ -150,13 +150,13 @@ test "equal-sized bitsets do not transfer across domains, segments or generation
 }
 
 test "only live eligible roots of this pinned reader may enter exact scanning" {
-    let d = read_declaration(r#"{"columns":{"budget":8192,"roots":[{"path":["s"],"kind":"string"},{"path":["v"],"kind":"vector","dimension":2}]}}"#)?
+    let d = read_settings(r#"{"columns":{"budget":8192,"roots":[{"path":["s"],"kind":"string"},{"path":["v"],"kind":"vector","dimension":2}]}}"#)?
     let .Some(c) = d.columns else { fail reject("columns") }
     let config = declaration(d.text, d.distance, d.numeric, d.groups, d.columns)
     let leaves = domain_builders(c, d.groups)
     let builders: Vec<GroupBuilder> = []
     let doc = std.json.Doc.parse(r#"{"properties":{"v":[1,2]}}"#)?
-    let remaining = domain_capacity(c, d.groups)?
+    let remaining = domain_capacity(d.columns, d.groups, d.column_budget)?
     let capacity = remaining
     assert add_domain(mut leaves, mut builders, doc.root(), c, d.groups, capacity, mut remaining)?
     let b = builder()

@@ -231,14 +231,14 @@ priv fn accepts_manifest(b: Builder, config: str) -> bool {
 }
 
 test "empty vector, field binding, checked spans and flat versus missing topology" {
-    let d = read_declaration(r#"{"columns":{"budget":8192,"roots":[{"path":["v"],"kind":"vector","dimension":2}]}}"#)?
+    let d = read_declaration(r#"{"columns":{"roots":[{"path":["v"],"kind":"vector","dimension":2}]}}"#)?
     let .Some(c) = d.columns else { fail reject("columns") }
     let config = declaration(d.text, d.distance, d.numeric, d.groups, d.columns)
     let leaves = domain_builders(c, d.groups)
     let b = builder()
     seal_domains(mut b, config, 1, leaves.view_of())?
     assert accepts_manifest(b, config)
-    assert !accepts_manifest(b, r#"{"columns":{"budget":8192,"roots":[{"path":["w"],"kind":"vector","dimension":2}]}}"#)
+    assert !accepts_manifest(b, r#"{"columns":{"roots":[{"path":["w"],"kind":"vector","dimension":2}]}}"#)
     let index = DOMAIN_HEADER + FIELD_BYTES
     for p in [16u64, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120,
         DOMAIN_HEADER, DOMAIN_HEADER + 8, DOMAIN_HEADER + 16, DOMAIN_HEADER + 24,
@@ -287,7 +287,7 @@ test "missing and present empty scalars differ; interior offsets cannot decrease
 }
 
 test "rehashed nonmonotone parent starts fail even if both endpoints and all counts agree" {
-    let d = read_declaration(r#"{"columns":{"budget":8192,"roots":[]},"groups":[{"path":["g"],"children":[{"name":"s","kind":"string"}]}]}"#)?
+    let d = read_declaration(r#"{"columns":{"roots":[]},"groups":[{"path":["g"],"children":[{"name":"s","kind":"string"}]}]}"#)?
     let .Some(c) = d.columns else { fail reject("columns") }
     let config = declaration(d.text, d.distance, d.numeric, d.groups, d.columns)
     let leaves = domain_builders(c, d.groups)
@@ -312,7 +312,7 @@ test "rehashed nonmonotone parent starts fail even if both endpoints and all cou
 }
 
 test "same-sized payloads cannot change role or move to another envelope" {
-    let d = read_declaration(r#"{"columns":{"budget":8192,"roots":[{"path":["a"],"kind":"string"},{"path":["b"],"kind":"string"}]}}"#)?
+    let d = read_declaration(r#"{"columns":{"roots":[{"path":["a"],"kind":"string"},{"path":["b"],"kind":"string"}]}}"#)?
     let .Some(c) = d.columns else { fail reject("columns") }
     let config = declaration(d.text, d.distance, d.numeric, d.groups, d.columns)
     let leaves = domain_builders(c, d.groups)

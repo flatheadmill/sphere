@@ -37,6 +37,7 @@ priv struct Receipt {
     digest: u64
     batch: u64
     budget: u64
+    @std.Json(default: true, omit_empty: true) column_budget: Option<u64>
     base: u64
     records: u64
     points: u64
@@ -59,7 +60,8 @@ priv struct Inventory {
     @std.Json(default: true) distance: Option<DistanceModel>
     @std.Json(default: true) numeric: Option<NumericConfig>
     @std.Json(default: true) groups: Option<Vec<GroupConfig>>
-    @std.Json(default: true) columns: Option<ColumnConfig>
+    @std.Json(default: true, omit_empty: true) columns: Option<ColumnConfig>
+    @std.Json(default: true, omit_empty: true) column_budget: Option<u64>
 }
 
 priv fn filename(dir: str, db: u64, key: u64) -> str {
@@ -110,19 +112,6 @@ priv fn inventory_format(inv: Inventory) -> str {
     if inv.text is .Some(_) { "SPHINV02" } else { "SPHINV01" }
 }
 
-// The derived encoder spells absent optionals as null. Keep the existing
-// CURRENT and inspect spelling, with no extra member, through SPHINV05.
-priv fn inventory_json(inv: Inventory) -> str {
-    let body = std.json.encode(inv)
-    if inv.columns is .None {
-        if body.ends_with(",\"columns\":null}") {
-            let legacy = std.text.strip_suffix(body, ",\"columns\":null}") ?? ""
-            return "$legacy}"
-        }
-    }
-    move body
-}
-
 priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
     fails { Rejection, std.sys.IoError } {
     if inv.generation == std.u64.MAX { fail reject("generation_exhausted") }
@@ -130,7 +119,7 @@ priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
     let key = reserve_name(dir, mut inv)?
     validate(inv)?
     let stage = filename(dir, inv.directory, key)
-    let body = inventory_json(inv)
+    let body = std.json.encode(inv)
     let buf = std.bytes.Bytes.new()
     buf.push_str(inventory_format(inv))
     buf.push_u64_le(std.hash.xxh64(body, 0))
@@ -164,7 +153,8 @@ priv fn empty_inventory(nonce: u64, move config: DirectoryConfig) -> Inventory {
     Inventory {
         directory: nonce, generation: 0, serial: 0, records: 0,
         live: 0, entries: [], receipts: [], text: move config.text, distance: config.distance,
-        numeric: move config.numeric, groups: move config.groups, columns: move config.columns
+        numeric: move config.numeric, groups: move config.groups, columns: move config.columns,
+        column_budget: config.column_budget
     }
 }
 
@@ -193,7 +183,7 @@ priv fn initialize(path: str, move config: DirectoryConfig) needs { std.sys.Fs, 
 }
 
 priv fn describe(inv: Inventory) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(inventory_json(inv))?
+    std.sys.Stdio.write_out(std.json.encode(inv))?
     std.sys.Stdio.write_out("\n")?
 }
 
@@ -213,12 +203,14 @@ priv fn validate(inv: Inventory) fails { Rejection } {
     if inv.distance is .Some(d) { check_radius(d)? }
     check_groups(inv.groups, inv.text, inv.numeric)?
     check_columns(inv.columns, inv.text, inv.numeric, inv.groups)?
+    let _ = domain_capacity(inv.columns, inv.groups, inv.column_budget)?
     let _ = property_fields(inv.numeric, inv.groups, inv.columns)?
     if inv.generation == 0 || inv.serial == 0 { fail reject("inventory_generation") }
     let seen: Map<u64, bool> = Map.new()
     let tokens: Map<str, bool> = Map.new()
     let high: u64 = 0
     for r in inv.receipts {
+        let _ = domain_capacity(inv.columns, inv.groups, r.column_budget)?
         if r.base != high || r.records > inv.records - high ||
             !valid_counts(r) || r.token.is_empty() || tokens.contains(r.token) {
             fail reject("inventory_receipt")

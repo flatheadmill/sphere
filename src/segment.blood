@@ -267,7 +267,7 @@ test "open checks the directory before exposing records" {
 // A standalone segment has no inventory to check its declaration.
 priv fn segment_config(seg: Segment) -> DirectoryConfig fails { Rejection } {
     if seg.version == 1 {
-        return DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None, columns: .None }
+        return std.Default.default()
     }
     let c = read_declaration(seg.config)?
     if seg.version != version(c.text, c.distance, c.numeric, c.groups, c.columns) ||

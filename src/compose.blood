@@ -52,9 +52,9 @@ priv fn compose_request(bytes: [u8]) -> (DirectoryConfig, Vec<Source>) fails { R
     let .Some(d) = n.get("declaration") else { fail reject("compose_declaration") }
     let .Some(list) = n.get("inputs") else { fail reject("compose_inputs") }
     if n.len() != 2 || !list.is_array() || list.len() < 2 { fail reject("compose_inputs") }
-    let config = if d.is_null() {
-        DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None, columns: .None }
-    } else { read_declaration(d.raw_bytes())? }
+    let config: DirectoryConfig = if d.is_null() {
+        std.Default.default()
+    } else { read_settings(d.raw_bytes())? }
     if config.text is .Some(_) { require_analyzer()? }
     let inputs: Vec<Source> = std.json.decode_bytes(list.raw_bytes()) catch {
         std.json.Bad { .. } => fail reject("compose_inputs")
@@ -237,8 +237,8 @@ priv fn copy_source(dir: str, mut target: Inventory, worker: Worker, config: str
         if r.rejected > 0 { at += 1 }
         target.receipts.push(Receipt {
             token: r.token.clone(), bytes: r.bytes, digest: r.digest, batch: r.batch,
-            budget: r.budget, base: r.base + offset, records: r.records, points: r.points,
-            lines: r.lines, areas: r.areas, rejected: r.rejected, log: r.log
+            budget: r.budget, column_budget: r.column_budget, base: r.base + offset, records: r.records,
+            points: r.points, lines: r.lines, areas: r.areas, rejected: r.rejected, log: r.log
         })
     }
     let log_end = at

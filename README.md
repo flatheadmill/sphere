@@ -418,8 +418,11 @@ to finite binary32, nearest with ties to even. It widens both operands
 to binary64 before subtraction and accumulates in coordinate order with
 separate rounding for subtraction, squaring and addition.
 
-`columns.budget` is an additional deterministic batch charge, not a limit
-on RSS, input, dictionaries or merge. Reserve 2,048 bytes plus 1,024 per
+`columns.budget` sets a local ingestion limit at `init` or `compose`.
+Inspection reports it as `column_budget` separately from the logical fields.
+Each add records the effective limit in its checkpoint and receipt. The
+limit applies to a deterministic batch charge, not to RSS, input,
+dictionaries or merge. Reserve 2,048 bytes plus 1,024 per
 root or child field. Charge 64 per feature, another 24 if grouped, 64 per
 observation, and `64 + 6 * (9 + value_bytes)` per scalar slot. Use zero
 value bytes for omission, decoded UTF-8 length for strings and the raw
@@ -427,6 +430,10 @@ number literal length **plus 10** for decimals. Each vector slot costs
 `6 * (1 + 4 * dimension)`, even when missing. Init rejects a budget below
 the fixed charge. A feature too large for a fresh batch gets `column_budget`;
 one that fits only a fresh batch starts it at the same source ordinal.
+
+Rebuild experimental `SPHERE16` directories that stored the budget in the
+segment declaration. That pre-release format is not accepted. Earlier
+`SPHERE11`–`SPHERE15` directories are unaffected.
 
 Opening a reader validates the mapped columns once per invocation. Even
 ordinary directory selectors currently scan declared scalar and child
@@ -809,7 +816,11 @@ with an unfinished add.
 ### Composing directories
 
 Build the parts independently. Give every add a different token, even
-in different directories. Use the same declaration in every part.
+in different directories. Use the same field declaration in every part.
+Column budgets can differ. The `columns.budget` in the composition request
+governs new adds in the destination. Retrying an imported token returns
+the original admission decisions under its recorded budget, even if a
+fresh add of those bytes in the destination would decide differently.
 Composition copies the finished segments into a new directory without
 rebuilding the indexes. It needs disk space for a full copy. It neither
 removes the inputs nor depends on them once the copy is complete.

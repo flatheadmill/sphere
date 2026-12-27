@@ -230,6 +230,9 @@ def column_boundary():
             with paused("batch_saved", *args) as p:
                 kill(p)
             state = json.loads((work / name / "ADD").read_bytes()[16:])
+            assert state["receipt"]["column_budget"] == fixed + parent
+            active = finish(launch(("db", name, "status")))["active"]
+            assert active["column_budget"] == fixed + parent
             assert state["offset"] == len(first + large)
             assert state["receipt"]["records"] == 2 and state["receipt"]["rejected"] == 1
             assert [(e["end"], e["rows"]) for e in state["entries"]] == [(2, 1)]

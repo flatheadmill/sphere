@@ -12,15 +12,14 @@ priv struct Batch {
 priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
     mode: u8, scheme: u64, index: bool, stream: bool, config: Option<TextConfig>,
     distance: Option<DistanceModel>, numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>,
-    columns: Option<ColumnConfig>)
+    columns: Option<ColumnConfig>, column_budget: Option<u64>)
     -> Batch needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
     let fields = property_fields(numeric, groups, columns)?
     let builders: Vec<GroupBuilder> = []
     for i in 0..fields.groups.len() { builders.push(group_builder()) }
     let leaves: Vec<LeafBuilder> = []
-    let capacity: u64 = 0
+    let capacity = domain_capacity(columns, groups, column_budget)?
     if columns is .Some(c) {
-        capacity = domain_capacity(c, groups)?
         leaves = domain_builders(c, groups)
     }
     let remaining = capacity
@@ -248,7 +247,8 @@ priv fn partition(dir: str, mut inv: Inventory, mut c: Checkpoint, data: [u8],
     while c.offset < data.len {
         let base = c.receipt.base + c.receipt.records
         let b = build_batch(data, c.offset, base, c.receipt.batch, c.receipt.budget, E7, ANCHOR,
-            true, false, inv.text, inv.distance, inv.numeric, inv.groups, inv.columns)?
+            true, false, inv.text, inv.distance, inv.numeric, inv.groups, inv.columns,
+            c.receipt.column_budget)?
         source.update(data[c.offset..b.next])
         c.offset = b.next
         c.prefix = source.finish()
@@ -308,6 +308,8 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>, move pending: Op
     let input = std.sys.Fs.mmap_ro_fd(fd)?
     defer std.ReadMap.close(move input)?
     let data = input.view_of()
+    // A published token may come from a composed input. Its budget and
+    // decisions belong to that original receipt, not to the target default.
     for r in inv.receipts {
         if r.token == args[4] {
             if r.bytes != data.len || r.batch != batch || r.budget != budget ||
@@ -335,7 +337,7 @@ priv fn add_input(dir: str, mut inv: Inventory, args: Vec<str>, move pending: Op
         .None => {
             let r = Receipt {
                 token: args[4].clone(), bytes: data.len, digest: input_digest(fd, data.len)?,
-                batch, budget, base: inv.records, records: 0,
+                batch, budget, column_budget: inv.column_budget, base: inv.records, records: 0,
                 points: 0, lines: 0, areas: 0, rejected: 0, log: absent()
             }
             let start = Checkpoint {

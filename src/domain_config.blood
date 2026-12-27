@@ -11,7 +11,6 @@ priv struct RootField {
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 priv struct ColumnConfig {
-    budget: u64
     roots: Vec<RootField>
 }
 
@@ -19,7 +18,7 @@ priv struct ColumnConfig {
 // not RSS. Input, dictionaries and merge auxiliary space are separate. Both
 // field counts are bounded by u32 before multiplying. Includes the manifest,
 // builder headers, initial scalar offsets and the initial child start.
-priv fn domain_capacity(c: ColumnConfig, groups: Option<Vec<GroupConfig>>) -> u64 fails { Rejection } {
+priv fn domain_fixed(c: ColumnConfig, groups: Option<Vec<GroupConfig>>) -> u64 fails { Rejection } {
     let count = c.roots.len()
     if count > 0xffffffff { fail reject("column_fields") }
     if groups is .Some(list) {
@@ -27,15 +26,27 @@ priv fn domain_capacity(c: ColumnConfig, groups: Option<Vec<GroupConfig>>) -> u6
         count += list[0].children.len()
     }
     if count == 0 { fail reject("column_fields") }
-    let fixed = 2048 + 1024 * count
-    if fixed > c.budget { fail reject("column_budget") }
-    c.budget - fixed
+    2048 + 1024 * count
+}
+
+// The directory default and each add's own effective budget are checked
+// against the schema, never against another writer's choice of budget.
+priv fn domain_capacity(columns: Option<ColumnConfig>, groups: Option<Vec<GroupConfig>>,
+    budget: Option<u64>) -> u64 fails { Rejection } {
+    let .Some(c) = columns else {
+        if budget is .Some(_) { fail reject("column_budget") }
+        return 0
+    }
+    let fixed = domain_fixed(c, groups)?
+    let .Some(limit) = budget else { fail reject("column_budget") }
+    if fixed > limit { fail reject("column_budget") }
+    limit - fixed
 }
 
 priv fn check_columns(columns: Option<ColumnConfig>, text: Option<TextConfig>,
     numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>) fails { Rejection } {
     let .Some(c) = columns else { return }
-    let _ = domain_capacity(c, groups)?
+    let _ = domain_fixed(c, groups)?
     let vector = false
     for i in 0..c.roots.len() {
         let f = c.roots[i]
@@ -171,9 +182,9 @@ priv fn parent_charge(capacity: u64, root: std.json.DocNode, c: ColumnConfig,
 }
 
 test "domain charge counts omitted dense slots and literal decimal bytes before staging" {
-    let d = read_declaration(r#"{"columns":{"budget":5000,"roots":[{"path":["x"],"kind":"vector","dimension":2},{"path":["n"],"kind":"number"}]},"numeric":{"paths":[["n"]]}}"#)?
+    let d = read_settings(r#"{"columns":{"budget":5000,"roots":[{"path":["x"],"kind":"vector","dimension":2},{"path":["n"],"kind":"number"}]},"numeric":{"paths":[["n"]]}}"#)?
     let .Some(c) = d.columns else { fail reject("columns") }
-    assert domain_capacity(c, d.groups)? == 904
+    assert domain_capacity(d.columns, d.groups, d.column_budget)? == 904
     let absent = std.json.Doc.parse(r#"{"properties":{}}"#)?
     let present = std.json.Doc.parse(r#"{"properties":{"x":[0,0]}}"#)?
     let decimal_value = std.json.Doc.parse(r#"{"properties":{"n":1.00e2}}"#)?
@@ -186,7 +197,7 @@ test "domain charge counts omitted dense slots and literal decimal bytes before 
         false
     } catch { Rejection { reason } => reason == "column_budget" }
     assert try {
-        let _ = read_declaration(r#"{"columns":{"budget":3071,"roots":[{"path":["s"],"kind":"string"}]}}"#)?
+        let _ = read_settings(r#"{"columns":{"budget":3071,"roots":[{"path":["s"],"kind":"string"}]}}"#)?
         false
     } catch { Rejection { reason } => reason == "column_budget" }
 }

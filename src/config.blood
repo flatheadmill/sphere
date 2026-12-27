@@ -14,12 +14,31 @@ priv struct NumericConfig {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct DirectoryConfig {
+priv struct ColumnInput {
+    roots: Vec<RootField>
+    @std.Json(default: true) budget: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct DirectoryInput {
     @std.Json(default: true) text: Option<TextConfig>
     @std.Json(default: true) distance: Option<DistanceModel>
     @std.Json(default: true) numeric: Option<NumericConfig>
     @std.Json(default: true) groups: Option<Vec<GroupConfig>>
-    @std.Json(default: true) columns: Option<ColumnConfig>
+    @std.Json(default: true) columns: Option<ColumnInput>
+}
+
+// Split the settings spelling at the input boundary. Only ColumnConfig
+// belongs in the canonical declaration, not the writer's batch policy.
+@derive(Default)
+priv struct DirectoryConfig {
+    text: Option<TextConfig>
+    distance: Option<DistanceModel>
+    numeric: Option<NumericConfig>
+    groups: Option<Vec<GroupConfig>>
+    columns: Option<ColumnConfig>
+    column_budget: Option<u64>
 }
 
 priv fn check_radius(model: DistanceModel) fails { Rejection } {
@@ -28,17 +47,37 @@ priv fn check_radius(model: DistanceModel) fails { Rejection } {
     }
 }
 
+priv fn read_settings(raw: [u8]) -> DirectoryConfig fails { Rejection } {
+    read_directory_config(raw, true)?
+}
+
 priv fn read_declaration(raw: [u8]) -> DirectoryConfig fails { Rejection } {
+    read_directory_config(raw, false)?
+}
+
+priv fn read_directory_config(raw: [u8], local: bool) -> DirectoryConfig fails { Rejection } {
     let doc = std.json.Doc.new()
     parse(mut doc, raw)?
     let n = doc.root()
     unique_keys(n)?
     if n.get("distance") is .None && n.get("text") is .None && n.get("numeric") is .None &&
         n.get("groups") is .None && n.get("columns") is .None {
-        return DirectoryConfig { text: .Some(read_config(raw)?), distance: .None, numeric: .None, groups: .None, columns: .None }
+        let c: DirectoryConfig = std.Default.default()
+        c.text = .Some(read_config(raw)?)
+        return move c
     }
-    let c: DirectoryConfig = std.json.decode_bytes(raw) catch {
+    let settings: DirectoryInput = std.json.decode_bytes(raw) catch {
         std.json.Bad { .. } => fail reject("directory_config")
+    }
+    let c = DirectoryConfig {
+        text: move settings.text, distance: settings.distance, numeric: move settings.numeric,
+        groups: move settings.groups, columns: .None, column_budget: .None
+    }
+    if move settings.columns is .Some(input) {
+        let .Some(value) = n.get("columns") else { fail reject("directory_config") }
+        if !local && value.get("budget") is .Some(_) { fail reject("column_policy") }
+        c.column_budget = input.budget
+        c.columns = .Some(ColumnConfig { roots: move input.roots })
     }
     if c.text is .Some(t) { check_config(t)? }
     else if n.get("text") is .Some(_) { fail reject("directory_config") }
@@ -49,6 +88,7 @@ priv fn read_declaration(raw: [u8]) -> DirectoryConfig fails { Rejection } {
     if c.columns is .None && n.get("columns") is .Some(_) { fail reject("directory_config") }
     check_groups(c.groups, c.text, c.numeric)?
     check_columns(c.columns, c.text, c.numeric, c.groups)?
+    if local { let _ = domain_capacity(c.columns, c.groups, c.column_budget)? }
     let _ = property_fields(c.numeric, c.groups, c.columns)?
     move c
 }
@@ -95,4 +135,17 @@ test "the radius belongs to the directory, not to a request" {
     assert same_declaration(r#"{"distance":{"radius_metres":6371000.0}}"#, expected)
     assert !same_declaration(r#"{"distance":{"radius_metres":3390000}}"#, expected)
     assert !same_declaration("", expected)
+}
+
+test "a column budget is required in settings and forbidden in a segment declaration" {
+    let local = r#"{"columns":{"budget":5000,"roots":[{"path":["s"],"kind":"string"}]}}"#
+    let settings = read_settings(local)?
+    let schema = declaration(settings.text, settings.distance, settings.numeric,
+        settings.groups, settings.columns)
+    assert read_declaration(schema)?.column_budget is .None
+    assert !same_declaration(local, schema)
+    assert try {
+        let _ = read_settings(schema)?
+        false
+    } catch { Rejection { reason } => reason == "column_budget" }
 }
