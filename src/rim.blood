@@ -119,7 +119,7 @@ priv fn locate_sample(g: GeometryView, nodes: [u8], x: V, mut s: Rim, mut stats:
 
 priv fn edge_visit(q: Band, x: Node, g: GeometryView, nodes: [u8], y: Node,
     mut s: Rim, mut stats: BandStats) -> bool fails { Rejection } {
-    let a = node_ball(q.literal, q.nodes.view_of(), x)
+    let a = q.nodes[x.index]
     let b = ball(nodes, y.index)
     if !convex(b) { fail reject("ball_cap") }
     stats.exact.ball_pairs += 1
@@ -151,7 +151,7 @@ priv fn edge_visit(q: Band, x: Node, g: GeometryView, nodes: [u8], y: Node,
     }
     stats.exact.leaf_pairs += 1
     load_part(g, mut s, y.first, mut stats)?
-    let left = span(q.literal, x)
+    let left = Span { start: x.first, end: x.first + x.count }
     for i in 0..s.arcs.len() {
         let arc = s.arcs[i]
         let combined = a.radius + arc.radius
@@ -190,6 +190,30 @@ priv fn edge_visit(q: Band, x: Node, g: GeometryView, nodes: [u8], y: Node,
     false
 }
 
+priv fn point_visit(q: Band, n: Node, stored: Shape, mut stats: BandStats) -> bool {
+    let p = stored.geometry.vertices[0].p
+    let b = q.nodes[n.index]
+    if beyond(p, b.center, b.radius + q.distance.chord) { return false }
+    if n.count == 0 {
+        return same_point(p, b.center) ||
+            (q.distance.radians > 0.0 && point_angle(p, b.center) <= q.distance.radians)
+    }
+    if n.count > 1 {
+        let (l, r) = children(n)
+        return point_visit(q, l, stored, mut stats) || point_visit(q, r, stored, mut stats)
+    }
+    let i = n.first
+    let a = q.literal.geometry.vertices[i].p
+    let z = q.literal.geometry.vertices[q.literal.ends[i]].p
+    if side(a, z, p) == 0.0 && on_arc(q.literal.axis, a, z, p) { return true }
+    if q.distance.radians == 0.0 { return false }
+    let left = Span { start: i, end: i + 1 }
+    let right = Span { start: 0, end: 0 }
+    near_vertices(q.literal, left, stored, right, q.distance, mut stats.exact) ||
+        (q.distance.radians < PI * 0.5 &&
+            near_arcs(stored, right, q.literal, left, q.distance, mut stats.exact))
+}
+
 priv fn rim_hit(seg: Segment, row: u64, q: Band, active: Active, mut s: Rim, mut stats: BandStats)
     -> bool fails { Rejection } {
     stats.rim += 1
@@ -220,19 +244,15 @@ priv fn rim_hit(seg: Segment, row: u64, q: Band, active: Active, mut s: Rim, mut
         stats.samples += 1
         return true
     }
-    let x = root_node(q.literal.runs.len())
     if g.kind == POINT {
-        if q.literal.geometry.kind != AREA && contains_point(q.literal, p) { return true }
-        if q.distance.radians == 0.0 { return false }
         s.part.geometry.vertices.clear()
         s.part.geometry.vertices.push(first)
         s.part.ends.clear()
         s.part.geometry.kind = POINT
-        let y = root_node(0)
-        let an = q.nodes.view_of()
-        return descend(q.literal, an, x, s.part, [], y, .Vertices, q.distance, mut stats.exact) ||
-            (q.distance.radians < PI * 0.5 &&
-                descend(q.literal, an, x, s.part, [], y, .Interiors, q.distance, mut stats.exact))
+        for i in 0..active.count {
+            if point_visit(q, active.nodes[i], s.part, mut stats) { return true }
+        }
+        return false
     }
     read_rings(mut s.header, g)
     s.ends.clear()

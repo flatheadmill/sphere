@@ -1,10 +1,18 @@
 namespace sphere
 
+@derive(Copy)
+priv struct StripEdge {
+    index: u32
+    rise: i32
+    left: f64
+    right: f64
+}
+
 priv struct Band {
     literal: Shape
-    nodes: std.bytes.Bytes
+    nodes: Vec<Ball>
     distance: Threshold
-    strips: Vec<Vec<u64>>
+    strips: Vec<Vec<StripEdge>>
 }
 
 priv fn strip(box: ChartBox, n: u64, p: V) -> u64 {
@@ -27,13 +35,48 @@ priv fn strip_count(s: Shape) -> u64 {
     n
 }
 
+@derive(Copy)
+priv struct VertexBox {
+    lo: V
+    hi: V
+}
+
+priv fn enclose(a: VertexBox, b: VertexBox) -> VertexBox {
+    VertexBox {
+        lo: V { x: a.lo.x.min(b.lo.x), y: a.lo.y.min(b.lo.y), z: a.lo.z.min(b.lo.z) }
+        hi: V { x: a.hi.x.max(b.hi.x), y: a.hi.y.max(b.hi.y), z: a.hi.z.max(b.hi.z) }
+    }
+}
+
+// Each leaf contributes both endpoints of one arc. Combining the
+// boxes of the two children avoids rescanning the edges at every
+// level. The half diagonal bounds every vertex in the box.
+priv fn literal_tree(s: Shape, n: Node, mut out: Vec<Ball>) -> VertexBox {
+    let bounds: VertexBox = if n.count == 1 {
+        let a = s.geometry.vertices[n.first].p
+        let b = s.geometry.vertices[s.ends[n.first]].p
+        enclose(VertexBox { lo: a, hi: a }, VertexBox { lo: b, hi: b })
+    } else {
+        let (l, r) = children(n)
+        let a = literal_tree(s, l, mut out)
+        let b = literal_tree(s, r, mut out)
+        enclose(a, b)
+    }
+    let delta = sub(bounds.hi, bounds.lo)
+    let center = scale(add(bounds.lo, bounds.hi), 0.5)
+    let b = Ball { center, radius: 0.5 * dot(delta, delta).sqrt() + PAD }
+    if !convex(b) { b = Ball { center: s.geometry.vertices[0].p, radius: s.extent } }
+    out[n.index] = b
+    bounds
+}
+
 priv fn band(n: std.json.DocNode, distance: Threshold) -> Band fails { Rejection } {
     let s = shape()
     read_geometry(mut s.geometry, n)?
     topology(s.geometry)?
     if s.geometry.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
     prepare(mut s)
-    let strips: Vec<Vec<u64>> = []
+    let strips: Vec<Vec<StripEdge>> = []
     if s.geometry.kind == AREA {
         let count = strip_count(s)
         for _ in 0..count { strips.push([]) }
@@ -42,16 +85,21 @@ priv fn band(n: std.json.DocNode, distance: Threshold) -> Band fails { Rejection
             let b = strip(s.bounds, count, s.points[s.ends[i]])
             let lo = if a < b { a } else { b }
             let hi = if a < b { b } else { a }
-            for j in lo..(hi + 1) { strips[j].push(i) }
+            let u = s.points[i]
+            let v = s.points[s.ends[i]]
+            let x = u.x / u.z
+            let y = v.x / v.z
+            for j in lo..(hi + 1) {
+                let rise: i32 = if j == lo || j == hi { 0 } else if a < b { 1 } else { -1 }
+                strips[j].push(StripEdge { index: i.to_u32(), rise, left: x.min(y), right: x.max(y) })
+            }
         }
     }
-    // The literal has one leaf per edge. Its run and vertex indexes
-    // agree, including at the closing edge of a ring.
-    s.runs.clear()
-    for i in 0..s.ends.len() {
-        s.runs.push(Run { start: i, end: i + 1, last: s.ends[i] })
-    }
-    let nodes = local_nodes(s)
+    // A literal has one leaf per edge, or one ball for a point.
+    let count = s.ends.len()
+    let size = if count == 0 { 1u64 } else { 2 * count - 1 }
+    let nodes = Vec.filled(size, Ball { center: s.geometry.vertices[0].p, radius: 0.0 })
+    if count != 0 { let _ = literal_tree(s, root_node(count), mut nodes) }
     let limit = distance
     limit.filtered = true
     Band { literal: move s, nodes: move nodes, distance: limit, strips: move strips }
@@ -59,17 +107,32 @@ priv fn band(n: std.json.DocNode, distance: Threshold) -> Band fails { Rejection
 
 // An edge outside the horizontal strip cannot cross the ray.
 // A shell adds a layer and each of its holes removes one.
-priv fn in_literal(q: Band, x: V) -> bool {
-    let p = chart(q.literal.axis, x)
+priv fn in_literal(q: Band, position: V) -> bool {
+    let p = chart(q.literal.axis, position)
     if outside_chart(p) { return false }
     let b = q.literal.bounds
     if p.x / p.z < b.left || p.x / p.z > b.right ||
         p.y / p.z < b.bottom || p.y / p.z > b.top { return false }
     let inside = false
     let k = strip(b, q.strips.len(), p)
-    for i in q.strips[k] {
+    let x = p.x / p.z
+    for e in q.strips[k] {
+        if e.right < x { continue }
+        if e.rise != 0 && e.left > x {
+            inside = !inside
+            continue
+        }
+        let i = e.index.to_u64()
         let a = q.literal.points[i]
         let b = q.literal.points[q.literal.ends[i]]
+        // In an interior strip the edge crosses the entire strip.
+        // Only the two endpoint strips need the full endpoint test.
+        if e.rise != 0 {
+            let d = side(a, b, p)
+            if d == 0.0 { return true }
+            if (d > 0.0) == (e.rise > 0) { inside = !inside }
+            continue
+        }
         let u = dy(a, p)
         let v = dy(b, p)
         if u == 0.0 && dx(a, p) == 0.0 { return true }
@@ -140,7 +203,7 @@ priv fn arc_bound(q: Band, n: Node, e: Envelope) -> Decision {
 // a range, account for every arc near any part of a stored feature.
 priv fn boundary(q: Band, n: Node, e: Envelope, mut stats: BandStats) -> Decision {
     stats.tree += 1
-    let b = node_ball(q.literal, q.nodes.view_of(), n)
+    let b = q.nodes[n.index]
     if beyond(e.center, b.center, e.outer + b.radius) { return .Clear }
     if e.inner > 0.0 {
         let delta = sub(e.center, q.literal.geometry.vertices[n.first].p)
@@ -172,7 +235,7 @@ priv struct Active {
 // Keep only the subtrees that can reach a posting in this cell.
 // If both children will not fit, keep their parent instead.
 priv fn retain_nodes(q: Band, n: Node, p: V, extent: f64, mut active: Active) -> bool {
-    let b = node_ball(q.literal, q.nodes.view_of(), n)
+    let b = q.nodes[n.index]
     if beyond(p, b.center, q.distance.chord + extent + b.radius) { return true }
     if n.count > 1 && b.radius > extent {
         let (l, r) = children(n)
@@ -193,6 +256,27 @@ priv fn decide(q: Band, active: Active, p: V, radius: f64, extent: f64, mut stat
         inner: q.distance.chord - radius - PAD
         outer: q.distance.chord + extent
     }
+    // A cell includes a separate allowance for the reach of a Feature.
+    // For a centre inside the literal it is enough to keep each
+    // possible first vertex within the requested distance. The rest
+    // of the stored geometry need not be anywhere near the literal.
+    let check_inside = q.literal.geometry.kind == AREA && e.inner <= 0.0 && extent > radius
+    if check_inside {
+        stats.inside += 1
+        if in_literal(q, p) {
+            // The angle for a chord t has derivative 1/sqrt(1-t*t/4).
+            // The largest slope between D and the radius bounds their
+            // angular difference. A crossing any farther along the
+            // minor arc leaves at most D to travel outside the literal.
+            let gap = (radius - q.distance.chord).max(0.0) + PAD
+            let slack = gap / (1.0 - 0.25 * radius * radius).sqrt()
+            let clear = Envelope { center: p, inner: 0.0, outer: radius.min(slack) }
+            for i in 0..active.count {
+                if boundary(q, active.nodes[i], clear, mut stats) is .Open { return .Open }
+            }
+            return .Near
+        }
+    }
     let result: Decision = .Clear
     for i in 0..active.count {
         match boundary(q, active.nodes[i], e, mut stats) {
@@ -204,7 +288,7 @@ priv fn decide(q: Band, active: Active, p: V, radius: f64, extent: f64, mut stat
             .Clear => {}
         }
     }
-    if q.literal.geometry.kind != AREA { return result }
+    if check_inside || q.literal.geometry.kind != AREA { return result }
     // Either no boundary reaches the cell or its radius is smaller
     // than the requested distance. In both cases an inside centre
     // proves that every anchor is close enough.
@@ -274,7 +358,7 @@ priv fn band_visit(seg: Segment, q: Band, parent: Active, c: Cell, start: u64, e
     for i in 0..parent.count {
         if !retain_nodes(q, parent.nodes[i], p, radius + 2.0 * c.width, mut active) {
             active.count = 1
-            active.nodes[0] = root_node(q.literal.runs.len())
+            active.nodes[0] = root_node(q.literal.ends.len())
             break
         }
     }
@@ -329,7 +413,7 @@ priv fn admit_ranges(cells: [u8], spans: [CellRange], bulk: u64, mut hits: Bits)
 priv fn band_search(seg: Segment, q: Band, mask: [u8], keep: Bits, mut stats: BandStats)
     -> Bits fails { Rejection } {
     check_anchors(seg)?
-    let all = Active { nodes: [root_node(q.literal.runs.len()); 12], count: 1 }
+    let all = Active { nodes: [root_node(q.literal.ends.len()); 12], count: 1 }
     let hits = bits(seg.rows)
     // A sparse property result already gives us the addresses to test.
     if keep.size != 0 && count_rows(keep) <= 1 + seg.rows / 2048 {
