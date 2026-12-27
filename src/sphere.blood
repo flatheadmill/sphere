@@ -104,7 +104,18 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
     provide { std.sys.Host, Quiet } {
-        run(std.os.args()) catch {
+        let args = std.os.args()
+        try {
+            if args.len() >= 3 && args[0] == "db" &&
+                (args[2] == "query" || args[2] == "verify" || args[2] == "join") {
+                let workers = query_workers(args)?
+                if workers == 1 {
+                    provide { std.tasks.Tasks.Deterministic } { directory_queries(args, workers)? }
+                } else {
+                    provide { std.tasks.PoolTasks } { directory_queries(args, workers)? }
+                }
+            } else { run(args)? }
+        } catch {
             Rejection { reason } => {
                 std.sys.Stdio.eprintln("{\"error\":\"$reason\"}")
                 return 2

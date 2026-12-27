@@ -47,8 +47,9 @@ priv fn write_match(mut out: std.bytes.Bytes, mut scratch: MatchScratch, seg: Se
     out.push_byte('}')
 }
 
-priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode, compare: bool)
-    needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode,
+    compare: bool, workers: u64) needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { Rejection, std.sys.IoError } {
     let fields = property_fields(inv.numeric, inv.groups)?
     if request.get("text") is .Some(_) || request.get("range") is .Some(_) ||
         request.get("exists") is .Some(_) || request.get("exact") is .Some(_) ||
@@ -57,38 +58,50 @@ priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.
         (request.get("path") is .Some(_) && request.get("center") is .None) {
         unique_keys(request)?
         let plan = selector(inv, request, fields, true)?
-        let selected = select_rows(inv, maps, plan, compare)?
+        let selected = directory_rows(inv, maps, plan, compare, workers)?
         write_selection(inv, maps, selected, plan.output)?
         return
     }
-    // Finish the search and any verification before writing the first
-    // match. The row lists together hold at most the requested limit.
     let spec = parse_query(request, fields, true)?
+    let width = search_width(inv, workers, SPATIAL_ROWS)
+    let sets: Vec<Bits> = []
     let rows: Vec<Vec<u64>> = []
     let total: u64 = 0
     let stats: Vec<Stats> = []
-    for i in 0..inv.entries.len() {
-        let seg = member(maps, i)?
-        let key = inv.entries[i].file.key
-        let limit = if total < spec.output.limit { spec.output.limit - total } else { 0u64 }
-        let found = search(seg, spec, compare, fields, mask_for(maps, i), key, limit)?
-        total += found.stats.total
-        stats.push(found.stats)
-        rows.push(move found.rows)
+    if width > 1 {
+        let (found, details) = search_caps(inv, maps, spec, compare, fields, width)?
+        sets = move found
+        stats = move details
+        for s in stats { total += s.total }
+    } else {
+        // The serial reader need only retain the prefix still wanted.
+        for i in 0..inv.entries.len() {
+            let seg = member(maps, i)?
+            let key = inv.entries[i].file.key
+            let limit = if total < spec.output.limit { spec.output.limit - total } else { 0u64 }
+            let found = search(seg, spec, compare, fields, mask_for(maps, i), key, .Some(limit))?
+            total += found.stats.total
+            stats.push(found.stats)
+            rows.push(move found.rows)
+        }
     }
-    let scratch = match_scratch(spec.output.features)
     let out = std.bytes.Bytes.new()
     let generation = inv.generation
     out.push_str("{\"generation\":$generation,\"matches\":[")
-    let first = true
-    for i in 0..rows.len() {
-        if rows[i].len() == 0 { continue }
-        let seg = member(maps, i)?
-        let key = inv.entries[i].file.key
-        for row in rows[i] {
-            if !first { out.push_byte(',') }
-            first = false
-            write_match(mut out, mut scratch, seg, key, row, spec.output.features)?
+    if width > 1 {
+        write_matches(mut out, inv, maps, sets.view_of(), spec.output)?
+    } else {
+        let scratch = match_scratch(spec.output.features)
+        let first = true
+        for i in 0..rows.len() {
+            if rows[i].len() == 0 { continue }
+            let seg = member(maps, i)?
+            let key = inv.entries[i].file.key
+            for row in rows[i] {
+                if !first { out.push_byte(',') }
+                first = false
+                write_match(mut out, mut scratch, seg, key, row, spec.output.features)?
+            }
         }
     }
     out.push_str("],\"total\":$total,\"segments\":")
@@ -97,8 +110,23 @@ priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.
     std.sys.Stdio.write_out(out)?
 }
 
-priv fn collection_queries(inv: Inventory, maps: [std.ReadMap], cmd: str)
-    needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+priv fn query_workers(args: Vec<str>) -> u64 fails { Rejection } {
+    if args.len() == 3 { return 1 }
+    if args[2] != "join" && args.len() == 5 && args[3] == "workers" {
+        return positive(args[4])?
+    }
+    fail reject("usage")
+}
+
+priv fn directory_queries(args: Vec<str>, workers: u64)
+    needs { std.sys.Fs, std.sys.Stdio, Events, std.tasks.Tasks }
+    fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let cmd = args[2].clone()
+    let files: Vec<std.ReadMap> = []
+    defer close_maps(move files)
+    let inv = snapshot(args[1], mut files, false)?
+    Events.phase("mapped")?
+    let maps = files.view_of()
     let bytes = std.sys.Stdio.read_all_bytes(16777216)?
     let doc = std.json.Doc.new()
     parse(mut doc, bytes)?
@@ -107,12 +135,12 @@ priv fn collection_queries(inv: Inventory, maps: [std.ReadMap], cmd: str)
         let it = root.elems()
         while it.next(root) is .Some(request) {
             if cmd == "join" { spatial_join(inv, maps, request)? }
-            else { collection_query(inv, maps, request, cmd == "verify")? }
+            else { collection_query(inv, maps, request, cmd == "verify", workers)? }
         }
     } else if cmd == "join" {
         spatial_join(inv, maps, root)?
     } else {
-        collection_query(inv, maps, root, cmd == "verify")?
+        collection_query(inv, maps, root, cmd == "verify", workers)?
     }
 }
 
@@ -179,8 +207,6 @@ priv fn read_collection(inv: Inventory, maps: [std.ReadMap], args: Vec<str>)
     let cmd = args[2].clone()
     if cmd == "inspect" && args.len() == 3 {
         describe(inv)?
-    } else if (cmd == "query" || cmd == "verify" || cmd == "join") && args.len() == 3 {
-        collection_queries(inv, maps, cmd)?
     } else if cmd == "dump" {
         let physical = physical_rows(args)?
         for i in 0..inv.entries.len() {

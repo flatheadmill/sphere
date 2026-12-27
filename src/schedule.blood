@@ -1,0 +1,271 @@
+namespace sphere
+
+// Small directories can take less time to search than to schedule.
+// A postings lookup needs more rows to repay the cost than a spatial
+// search or a scan of the stored features.
+priv const SPATIAL_ROWS: u64 = 512
+priv const PROPERTY_ROWS: u64 = 8192
+
+priv fn search_width(inv: Inventory, limit: u64, grain: u64) -> u64 needs { std.tasks.Tasks } {
+    let count = std.num.min(inv.entries.len(), inv.live / grain)
+    if limit == 1 || count < 2 { return 1 }
+    std.num.min(count, std.num.min(limit, std.tasks.Tasks.width()))
+}
+
+// Each worker owns its results. The counter assigns indices, not
+// memory. The parent reads the results only after the workers join.
+priv struct Claims {
+    next: std.sync.Atomic<u64>
+    count: u64
+}
+
+priv fn claims(count: u64) -> Claims {
+    Claims { next: std.sync.Atomic.new(0u64), count }
+}
+
+priv fn claim(c: Claims) -> Option<u64> {
+    if std.tasks.scope_cancelled() { return .None }
+    let i = c.next.fetch_add(1, .Relaxed)
+    if i >= c.count { .None } else { .Some(i) }
+}
+
+priv struct Part<T> {
+    data: T
+    error: Option<(u64, str)>
+}
+
+// Every earlier segment has been claimed by the time one fails.
+// Stop issuing work, but allow earlier searches to finish so that
+// the caller sees the same error it would have seen in order.
+priv fn stop<T>(c: Claims, mut part: Part<T>, i: u64, move reason: str) {
+    c.next.store(c.count, .Relaxed)
+    part.error = .Some((i, move reason))
+}
+
+priv fn check_parts<T>(jobs: Claims, parts: Vec<Part<T>>) fails { Rejection } {
+    if std.tasks.scope_cancelled() || jobs.next.load(.Relaxed) < jobs.count {
+        fail reject("cancelled")
+    }
+    let first = std.u64.MAX
+    let reason = ""
+    for part in parts {
+        if part.error is .Some(e) && e.0 < first {
+            first = e.0
+            reason = e.1.clone()
+        }
+    }
+    if first != std.u64.MAX { fail reject(move reason) }
+}
+
+priv struct LocalSelection {
+    rows: Vec<(u64, Bits)>
+    stats: SelectionStats
+    spatial: LiteralWork
+}
+
+priv fn add_counters(mut total: SelectionStats, part: SelectionStats) {
+    total.geometry_decodes += part.geometry_decodes
+    for i in 0..part.exact.len() {
+        total.exact[i].postings += part.exact[i].postings
+        total.exact[i].drives += part.exact[i].drives
+        total.exact[i].reads += part.exact[i].reads
+    }
+    for i in 0..part.ranges.len() {
+        total.ranges[i].values += part.ranges[i].values
+        total.ranges[i].postings += part.ranges[i].postings
+        total.ranges[i].live_rows += part.ranges[i].live_rows
+        total.ranges[i].ns += part.ranges[i].ns
+    }
+    for i in 0..part.scopes.len() {
+        total.scopes[i].lists += part.scopes[i].lists
+        total.scopes[i].entries += part.scopes[i].entries
+        total.scopes[i].observations += part.scopes[i].observations
+        total.scopes[i].parents += part.scopes[i].parents
+        total.scopes[i].live_rows += part.scopes[i].live_rows
+        total.scopes[i].ns += part.scopes[i].ns
+    }
+}
+
+priv fn add_probes(mut total: JoinStats, part: JoinStats) {
+    total.vertices += part.vertices
+    total.root_rejects += part.root_rejects
+    total.ball_pairs += part.ball_pairs
+    total.leaf_pairs += part.leaf_pairs
+    total.edge_pairs += part.edge_pairs
+    total.vertex_pairs += part.vertex_pairs
+    total.vertex_arcs += part.vertex_arcs
+    total.ranges += part.ranges
+    total.candidates += part.candidates
+    total.live_candidates += part.live_candidates
+    total.eligible += part.eligible
+    total.probe_decodes += part.probe_decodes
+    total.cap_rejects += part.cap_rejects
+    total.box_rejects += part.box_rejects
+    total.comparisons += part.comparisons
+    total.ball_rejects += part.ball_rejects
+    total.matches += part.matches
+    total.ranges_ns += part.ranges_ns
+    total.containment_ns += part.containment_ns
+    total.intersection_ns += part.intersection_ns
+}
+
+priv fn add_spatial(mut total: LiteralWork, part: LiteralWork) {
+    total.cell_segments += part.cell_segments
+    total.direct_segments += part.direct_segments
+    total.direct_bytes += part.direct_bytes
+    total.range_postings += part.range_postings
+    add_probes(mut total.probes, part.probes)
+    total.within.cells += part.within.cells
+    total.within.bulk += part.within.bulk
+    total.within.rejected += part.within.rejected
+    total.within.direct += part.within.direct
+    total.within.rim += part.within.rim
+    total.within.root_hits += part.within.root_hits
+    total.within.headers += part.within.headers
+    total.within.ray_nodes += part.within.ray_nodes
+    add_probes(mut total.within.exact, part.within.exact)
+}
+
+priv fn directory_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare: bool, workers: u64)
+    -> Selection needs { std.tasks.Tasks } fails { Rejection } {
+    // Expansion counts distinct words across the whole directory.
+    if plan.text is .Some(_) { return select_rows(inv, maps, plan, compare)? }
+    let n = inv.entries.len()
+    let grain = if !compare && plan.window is .All { PROPERTY_ROWS } else { SPATIAL_ROWS }
+    let width = search_width(inv, workers, grain)
+    if width <= 1 { return select_rows(inv, maps, plan, compare)? }
+    let jobs = claims(n)
+    let parts = std.tasks.run_workers(width, |_: u64| -> Part<LocalSelection> {
+        let work = Expansion { seen: Map.new(), excess_rows: false, stats: std.Default.default() }
+        let data = LocalSelection {
+            rows: [], stats: selection_stats(plan), spatial: std.Default.default()
+        }
+        let part = Part { data: move data, error: .None }
+        while claim(jobs) is .Some(i) {
+            let found = select_member(maps, i, plan, mut work,
+                mut part.data.stats, mut part.data.spatial) catch {
+                Rejection { reason } => {
+                    stop(jobs, mut part, i, move reason)
+                    break
+                }
+            }
+            part.data.rows.push((i, move found))
+        }
+        move part
+    })
+    check_parts(jobs, parts)?
+    let stats = selection_stats(plan)
+    let spatial: LiteralWork = std.Default.default()
+    let rows: Vec<Bits> = []
+    for _ in 0..n { rows.push(bits(0)) }
+    for i in 0..parts.len() {
+        add_counters(mut stats, parts[i].data.stats)
+        add_spatial(mut spatial, parts[i].data.spatial)
+        for j in 0..parts[i].data.rows.len() {
+            let index = parts[i].data.rows[j].0
+            rows[index] = std.mem.replace(mut parts[i].data.rows[j].1, bits(0))
+        }
+    }
+    spatial_stats(plan, mut stats, mut spatial)
+    if compare {
+        let fields = property_fields(inv.numeric, inv.groups)?
+        check_directory(inv, maps, plan, rows.view_of(), fields, width)?
+    }
+    if !plan.exact_list { stats.exact.clear() }
+    Selection { rows: move rows, stats: move stats }
+}
+
+// Complete selection before starting verification. A selection
+// error in a later segment precedes any verification error.
+priv fn check_directory(inv: Inventory, maps: [std.ReadMap], plan: Selector, rows: [Bits],
+    fields: PropertyFields, width: u64) needs { std.tasks.Tasks } fails { Rejection } {
+    let jobs = claims(rows.len)
+    let parts = std.tasks.run_workers(width, |_: u64| -> Part<()> {
+        let part = Part { data: (), error: .None }
+        while claim(jobs) is .Some(i) {
+            try {
+                let seg = member(maps, i)?
+                check_membership(plan, seg, mask_for(maps, i), rows[i], fields, inv.groups)?
+            } catch {
+                Rejection { reason } => {
+                    stop(jobs, mut part, i, move reason)
+                    break
+                }
+            }
+        }
+        move part
+    })
+    check_parts(jobs, parts)?
+}
+
+// A cap query verifies each segment as it goes. It reports separate
+// counters for each segment, even after reaching the output limit.
+priv fn search_caps(inv: Inventory, maps: [std.ReadMap], spec: Request, compare: bool,
+    fields: PropertyFields, width: u64) -> (Vec<Bits>, Vec<Stats>)
+    needs { std.tasks.Tasks } fails { Rejection } {
+    let n = inv.entries.len()
+    let jobs = claims(n)
+    let parts = std.tasks.run_workers(width, |_: u64| -> Part<Vec<(u64, Found)>> {
+        let part: Part<Vec<(u64, Found)>> = Part { data: [], error: .None }
+        while claim(jobs) is .Some(i) {
+            try {
+                let seg = member(maps, i)?
+                let key = inv.entries[i].file.key
+                let found = search(seg, spec, compare, fields, mask_for(maps, i), key, .None)?
+                part.data.push((i, move found))
+            } catch {
+                Rejection { reason } => {
+                    stop(jobs, mut part, i, move reason)
+                    break
+                }
+            }
+        }
+        move part
+    })
+    check_parts(jobs, parts)?
+    let rows: Vec<Bits> = []
+    for _ in 0..n { rows.push(bits(0)) }
+    let stats: Vec<Stats> = Vec.filled(n, std.Default.default())
+    for i in 0..parts.len() {
+        for j in 0..parts[i].data.len() {
+            let index = parts[i].data[j].0
+            stats[index] = parts[i].data[j].1.stats
+            rows[index] = std.mem.replace(mut parts[i].data[j].1.hits, bits(0))
+        }
+    }
+    (move rows, move stats)
+}
+
+test "a later failure stops claims but does not hide an earlier error" {
+    let jobs = claims(80)
+    let first = Part { data: (), error: .None }
+    let second = Part { data: (), error: .None }
+    assert claim(jobs) == .Some(0)
+    assert claim(jobs) == .Some(1)
+    stop(jobs, mut second, 1, "later")
+    assert claim(jobs) == .None
+    stop(jobs, mut first, 0, "earlier")
+    let parts: Vec<Part<()>> = [move second, move first]
+    assert try {
+        check_parts(jobs, parts)?
+        false
+    } catch { Rejection { reason } => reason == "earlier" }
+}
+
+test "a cancelled search cannot return a partial result" {
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let jobs = claims(10)
+            assert claim(jobs) == .Some(0)
+            std.tasks.scope_token().cancel()
+            let parts = std.tasks.run_workers(2, |_: u64| -> Part<Option<u64>> {
+                Part { data: claim(jobs), error: .None }
+            })
+            for part in parts { assert part.data == .None }
+            assert try {
+                check_parts(jobs, parts)?
+                false
+            } catch { Rejection { reason } => reason == "cancelled" }
+        }
+    }
+}

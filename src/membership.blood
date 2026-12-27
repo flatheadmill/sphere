@@ -407,61 +407,76 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
 }
 
 // Return only live rows, whether the caller is a query or a join.
-priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare: bool)
-    -> Selection fails { Rejection } {
-    let started = std.perf.now_ns()
-    let work = Expansion { seen: Map.new(), excess_rows: false, stats: std.Default.default() }
+priv fn selection_stats(plan: Selector) -> SelectionStats {
     let stats: SelectionStats = std.Default.default()
-    let spatial_work: LiteralWork = std.Default.default()
     stats.single_range = plan.single_range
     stats.exact = Vec.filled(plan.exact.len(), std.Default.default())
     stats.ranges = Vec.filled(plan.ranges.len(), std.Default.default())
     stats.scopes = Vec.filled(plan.scopes.len(), std.Default.default())
-    let rows: Vec<Bits> = []
-    for i in 0..inv.entries.len() {
-        let seg = member(maps, i)?
-        let mask = mask_for(maps, i)
-        // A zero size means no condition yet. An empty result still
-        // has one bit for each row in the segment.
-        let keep = bits(0)
-        if plan.exact.len() > 0 {
-            keep = exact_rows(seg, mask, plan.exact.view_of(), mut stats.exact)?
-        }
-        // Each range and scope reports its own live count, even if
-        // another condition has already ruled out this segment.
-        for j in 0..plan.ranges.len() {
-            let found = range_rows(seg, mask, plan.ranges[j], mut stats.ranges[j])?
-            if keep.size == 0 { keep = move found }
-            else { intersect_rows(mut keep, found) }
-        }
-        for j in 0..plan.scopes.len() {
-            let start = std.perf.now_ns()
-            let parents = scope_rows(seg, mask, plan.scopes[j], mut stats.scopes[j])?
-            stats.scopes[j].ns += std.perf.now_ns() - start
-            if keep.size == 0 { keep = move parents }
-            else { intersect_rows(mut keep, parents) }
-        }
-        // Even an empty range cannot reduce the number of live words
-        // expanded across the directory. Only the row count is local.
-        if plan.text is .Some(t) {
-            keep = candidate_rows(mut work, t, seg, mask, keep, plan.window, mut spatial_work)?
-        } else if plan.window is .Within { query, .. } {
-            keep = band_search(seg, query, mask, keep, mut spatial_work.within)?
-        } else if plan.window is .Intersects { literal, nodes, .. } {
-            keep = literal_rows(seg, mask, keep, literal, nodes.view_of(),
-                std.u64.MAX, mut spatial_work)?
-        } else if plan.window is .Cap { cap: q } {
-            filter_cap(mut keep, seg, q, mut stats.geometry_decodes)?
-        }
-        rows.push(move keep)
+    move stats
+}
+
+priv fn select_member(maps: [std.ReadMap], i: u64, plan: Selector, mut work: Expansion,
+    mut stats: SelectionStats, mut spatial_work: LiteralWork) -> Bits fails { Rejection } {
+    let seg = member(maps, i)?
+    let mask = mask_for(maps, i)
+    // A zero size means no condition yet. An empty result still
+    // has one bit for each row in the segment.
+    let keep = bits(0)
+    if plan.exact.len() > 0 {
+        keep = exact_rows(seg, mask, plan.exact.view_of(), mut stats.exact)?
     }
-    if work.excess_rows { fail reject("text_candidates") }
+    // Each range and scope reports its own live count, even if
+    // another condition has already ruled out this segment.
+    for j in 0..plan.ranges.len() {
+        let found = range_rows(seg, mask, plan.ranges[j], mut stats.ranges[j])?
+        if keep.size == 0 { keep = move found }
+        else { intersect_rows(mut keep, found) }
+    }
+    for j in 0..plan.scopes.len() {
+        let start = std.perf.now_ns()
+        let parents = scope_rows(seg, mask, plan.scopes[j], mut stats.scopes[j])?
+        stats.scopes[j].ns += std.perf.now_ns() - start
+        if keep.size == 0 { keep = move parents }
+        else { intersect_rows(mut keep, parents) }
+    }
+    // Even an empty range cannot reduce the number of live words
+    // expanded across the directory. Only the row count is local.
+    if plan.text is .Some(t) {
+        keep = candidate_rows(mut work, t, seg, mask, keep, plan.window, mut spatial_work)?
+    } else if plan.window is .Within { query, .. } {
+        keep = band_search(seg, query, mask, keep, mut spatial_work.within)?
+    } else if plan.window is .Intersects { literal, nodes, .. } {
+        keep = literal_rows(seg, mask, keep, literal, nodes.view_of(),
+            std.u64.MAX, mut spatial_work)?
+    } else if plan.window is .Cap { cap: q } {
+        filter_cap(mut keep, seg, q, mut stats.geometry_decodes)?
+    }
+    move keep
+}
+
+priv fn spatial_stats(plan: Selector, mut stats: SelectionStats, mut spatial_work: LiteralWork) {
     if plan.window is .Within { prepare_ns, .. } {
         spatial_work.within.prepare_ns = prepare_ns
         stats.within = .Some(within_stats(spatial_work.within))
     } else if plan.window is .Intersects { literal, prepare_ns, .. } {
         stats.literal = .Some(literal_stats(literal, prepare_ns, spatial_work))
     }
+}
+
+priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare: bool)
+    -> Selection fails { Rejection } {
+    let started = std.perf.now_ns()
+    let work = Expansion { seen: Map.new(), excess_rows: false, stats: std.Default.default() }
+    let stats = selection_stats(plan)
+    let spatial_work: LiteralWork = std.Default.default()
+    let rows: Vec<Bits> = []
+    for i in 0..inv.entries.len() {
+        let keep = select_member(maps, i, plan, mut work, mut stats, mut spatial_work)?
+        rows.push(move keep)
+    }
+    if work.excess_rows { fail reject("text_candidates") }
+    spatial_stats(plan, mut stats, mut spatial_work)
     if plan.text is .Some(t) {
         let selected = std.perf.now_ns()
         work.stats.selection_ns = selected - started
@@ -517,24 +532,17 @@ priv fn write_selection_stats(mut out: std.bytes.Bytes, stats: SelectionStats, p
     }
 }
 
-priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection, output: QueryOutput)
-    needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
-    let out = std.bytes.Bytes.new()
+priv fn write_matches(mut out: std.bytes.Bytes, inv: Inventory, maps: [std.ReadMap],
+    sets: [Bits], output: QueryOutput) needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
     let scratch = match_scratch(output.features)
     let limit = output.limit
-    let generation = inv.generation
-    let total: u64 = 0
-    for rows in selected.rows { total += count_rows(rows) }
-    out.push_str("{\"generation\":$generation,\"total\":$total")
-    write_selection_stats(mut out, selected.stats, "")
-    out.push_str(",\"matches\":[")
     let count: u64 = 0
-    for i in 0..selected.rows.len() {
+    for i in 0..sets.len {
         if count == limit { break }
         let seg = member(maps, i)?
-        for k in 0..selected.rows[i].words.len() {
+        for k in 0..sets[i].words.len() {
             if count == limit { break }
-            let pending = selected.rows[i].words[k]
+            let pending = sets[i].words[k]
             while pending != 0 && count < limit {
                 let row = k * 64 + pending.trailing_zeros()
                 pending = pending & (pending - 1)
@@ -544,6 +552,18 @@ priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection
             }
         }
     }
+}
+
+priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection, output: QueryOutput)
+    needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let generation = inv.generation
+    let total: u64 = 0
+    for rows in selected.rows { total += count_rows(rows) }
+    out.push_str("{\"generation\":$generation,\"total\":$total")
+    write_selection_stats(mut out, selected.stats, "")
+    out.push_str(",\"matches\":[")
+    write_matches(mut out, inv, maps, selected.rows.view_of(), output)?
     out.push_str("]}\n")
     std.sys.Stdio.write_out(out)?
 }

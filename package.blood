@@ -1,5 +1,5 @@
 Package {
     name: "sphere"
     entry: "sphere.main"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
 }

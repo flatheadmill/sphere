@@ -104,6 +104,30 @@ input `ordinal`, a `segment` key, a zero-based local `row` and the feature's
 count rejections. They do not change when rows are deleted or segments are
 merged. A feature identifier need not be unique.
 
+Directory searches run serially by default. To let a query or verification
+search several segments at a time, give the maximum number of workers:
+
+```sh
+./sphere db places query workers 4
+./sphere db places verify workers 2
+```
+
+The limit includes the calling thread. The reader can use fewer workers
+for small directories or when the runtime provides fewer threads. A single
+segment always runs serially. Text searches also run serially because
+their word and candidate limits apply across segments. Joins do not take
+a worker count.
+
+Requests in an array run one at a time. Each process has its own budget.
+When running several processes, divide the available threads among them.
+Each active search needs its own working memory. A parallel cap query
+also keeps one result bit per physical row until the workers finish.
+
+The reader counts every match before applying the output limit in
+directory order. It reports the same search error it would have found
+in that order. Times summed across segments measure work, not elapsed
+time when searches overlap.
+
 To get the complete GeoJSON Feature with each match, set `features` to
 true in a directory `query` or `verify` request.
 
