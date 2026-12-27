@@ -47,7 +47,22 @@ test "a leaf includes the far end of a closing edge" {
 
 test "an uncertified box selects the anchor fallback" {
     let g = empty_geometry()
+    g.kind = LINE
     for lon in [0.0f64, 120.0, -120.0] { g.vertices.push(position(lon, 0.0)?) }
     let b = fit(g, [Run { start: 0, end: 2, last: 2 }])
     assert equal(b.center, g.vertices[0].p)
+    for v in g.vertices { check_end(b, v.p)? }
+    assert !convex(b)
+}
+
+test "empty, nonfinite and negative balls cannot reject" {
+    let p = V { x: 1.0, y: 0.0, z: 0.0 }
+    let q = V { x: -1.0, y: 0.0, z: 0.0 }
+    let b = Ball { center: q, radius: 0.0 }
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    for bad in [Ball { center: V { x: 0.0, y: 0.0, z: 0.0 }, radius: 0.0 },
+        Ball { center: p, radius: -0.1 }, Ball { center: p, radius: nan },
+        Ball { center: V { x: nan, y: 0.0, z: 1.0 }, radius: 0.0 }] {
+        assert !convex(bad) && !separated(bad, b, 0.0)
+    }
 }

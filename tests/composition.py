@@ -203,6 +203,9 @@ with tempfile.TemporaryDirectory() as tmp:
     refuse(request("reverse", "duplicate"), b"compose_deletions")
     run("db", "reverse", "merge")
     refuse(request("reverse", "duplicate"), b"compose_deletions")
+    chain = dict(type="LineString", coordinates=[[i, i % 2] for i in range(34)])
+    row = dict(type="Feature", properties=dict(n=4), geometry=chain)
+    line = b'\x1e' + json.dumps(row).encode() + b'\n'
     # Exercise each header size and the declarations that share one.
     text = dict(analyzer="unicode18-v1", policy="osa-v1", paths=[["name"]])
     group = dict(path=["tags"], children=[dict(name="rank", kind="number")])
@@ -217,7 +220,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for i in range(2):
             token = f"v{version}-input-{i}"
             for name in (names[i], names[2]):
-                add(name, token, point + bad)
+                add(name, token, point + line + bad)
         target = f"v{version}"
         publish(target, prepare(target, request(*names[:2], config=config)))
         compare(names[2], target)

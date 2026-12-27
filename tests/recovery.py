@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -439,6 +440,17 @@ with tempfile.TemporaryDirectory() as tmp:
                     db(*op, ok=False)
             assert db("inspect") == old
         path.write_bytes(saved)
+
+    # A staged point still has a leaf count. A good header must not
+    # allow damage to the last section to survive a resumed add.
+    saved = segment.read_bytes()
+    assert saved[:8] == b"SPHERE11"
+    sizes = struct.unpack_from("<10Q", saved, 64)
+    at = 232 + sum((n + 7) // 8 * 8 for n in sizes[:9])
+    segment.write_bytes(saved[:at] + b"!" + saved[at+1:])
+    assert b"section_checksum" in db(*staged, ok=False)
+    assert checkpoint() == first
+    segment.write_bytes(saved)
 
     # Do not accept a good header on a changed rejection prefix.
     log.write_bytes(prefix[:-1] + b"!" + b"tail")

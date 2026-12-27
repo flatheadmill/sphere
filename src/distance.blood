@@ -72,8 +72,10 @@ priv fn interior_angle(a: V, b: V, x: V, length: f64, normal: V) -> f64 {
 
 // Only the nearer foot on the great circle can improve on the
 // endpoints. Test its position before measuring its distance.
-priv fn near_arcs(points: Geometry, arcs: Shape, distance: Threshold, mut stats: JoinStats) -> bool {
-    for i in 0..arcs.ends.len() {
+priv fn near_arcs(points: Shape, r: Span, arcs: Shape, s: Span, distance: Threshold,
+    mut stats: JoinStats) -> bool {
+    let end = vertex_end(points, r)
+    for i in s.start..s.end {
         let a = arcs.geometry.vertices[i].p
         let b = arcs.geometry.vertices[arcs.ends[i]].p
         let n = twice_normal(a, b)
@@ -84,9 +86,9 @@ priv fn near_arcs(points: Geometry, arcs: Shape, distance: Threshold, mut stats:
         // chord of a, including the perpendicular foot.
         let ab = sub(a, b)
         let reach = dot(ab, ab).sqrt() + distance.chord
-        for v in points.vertices {
+        for j in r.start..end {
             stats.vertex_arcs += 1
-            let x = v.p
+            let x = points.geometry.vertices[j].p
             if beyond(a, x, reach) { continue }
             stats.wedge_tests += 1
             if side(normal, a, x) <= 0.0 || side(normal, x, b) <= 0.0 { continue }
@@ -98,20 +100,20 @@ priv fn near_arcs(points: Geometry, arcs: Shape, distance: Threshold, mut stats:
 }
 
 // For disjoint minor arcs a closest pair includes an endpoint of
-// at least one arc. Visit each vertex pair once, then test the
-// interior of each arc against the vertices of the other geometry.
-priv fn near_disjoint(a: Shape, b: Shape, distance: Threshold, mut stats: JoinStats) -> bool {
-    for u in a.geometry.vertices {
-        for v in b.geometry.vertices {
+// at least one arc. The owner of that vertex tests it against all
+// relevant vertices and arc interiors of the other geometry.
+priv fn near_vertices(a: Shape, r: Span, b: Shape, s: Span, distance: Threshold,
+    mut stats: JoinStats) -> bool {
+    let end = vertex_end(b, s)
+    for i in r.start..vertex_end(a, r) {
+        let u = a.geometry.vertices[i].p
+        for j in s.start..end {
             stats.vertex_pairs += 1
-            if beyond(u.p, v.p, distance.chord) { continue }
+            let v = b.geometry.vertices[j].p
+            if beyond(u, v, distance.chord) { continue }
             stats.point_angles += 1
-            if point_angle(u.p, v.p) <= distance.radians { return true }
+            if point_angle(u, v) <= distance.radians { return true }
         }
     }
-    // The open complement of each vertex cap is now convex. Each
-    // vertex of A is therefore too far from all of B. In turn, each
-    // point of B is too far from all vertices of A, hence all of A.
-    if distance.radians >= PI * 0.5 { return false }
-    near_arcs(a.geometry, b, distance, mut stats) || near_arcs(b.geometry, a, distance, mut stats)
+    false
 }

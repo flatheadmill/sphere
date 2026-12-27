@@ -97,6 +97,10 @@ priv struct JoinStats {
     cap_rejects: u64
     box_rejects: u64
     comparisons: u64
+    root_rejects: u64
+    ball_pairs: u64
+    ball_rejects: u64
+    leaf_pairs: u64
     edge_pairs: u64
     vertex_pairs: u64
     point_angles: u64
@@ -109,6 +113,8 @@ priv struct JoinStats {
     probe_setup_ns: u64
     traversal_ns: u64
     ranges_ns: u64
+    decode_ns: u64
+    containment_ns: u64
     intersection_ns: u64
     distance_ns: u64
     ns: u64
@@ -171,7 +177,8 @@ priv fn decode_shape(mut s: Shape, seg: Segment, row: u64) fails { Rejection } {
     prepare(mut s)
 }
 
-priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape, distance: Threshold) -> bool {
+priv fn compare_stored(mut stats: JoinStats, a: Shape, an: [u8], b: Shape, seg: Segment,
+    row: u64, distance: Threshold) -> bool fails { Rejection } {
     let bound = a.extent + b.extent + distance.chord
     if beyond(a.geometry.vertices[0].p, b.geometry.vertices[0].p, bound) {
         stats.cap_rejects += 1
@@ -183,17 +190,39 @@ priv fn compare_shapes(mut stats: JoinStats, a: Shape, b: Shape, distance: Thres
         return false
     }
     stats.comparisons += 1
+    // The decoded shape may already be in the cache. Do not touch
+    // the tree column until the shape bounds have failed to settle it.
+    let bn = stored_nodes(seg, row, b)?
+    compare_shapes(mut stats, a, an, b, bn, apart, distance)
+}
+
+priv fn compare_shapes(mut stats: JoinStats, a: Shape, an: [u8], b: Shape, bn: [u8],
+    apart: bool, distance: Threshold) -> bool {
     if distance.radians == PI { return true }
-    let start = std.perf.now_ns()
-    // Disjoint boxes rule out intersection, not proximity.
-    if !apart {
-        let hit = intersects(a, b, mut stats.edge_pairs)
-        let end = std.perf.now_ns()
-        stats.intersection_ns += end - start
-        if hit || distance.radians == 0.0 { return hit }
-        start = end
+    let x = root_node(a.runs.len())
+    let y = root_node(b.runs.len())
+    // Only the root cap contains the entire bounded side of every
+    // shell. Disjoint boundary runs alone cannot rule out containment.
+    if separated(node_ball(a, an, x), node_ball(b, bn, y), distance.chord) {
+        stats.root_rejects += 1
+        return false
     }
-    let near = near_disjoint(a, b, distance, mut stats)
+    if !apart {
+        let start = std.perf.now_ns()
+        let inside = sample_hit(a, b)
+        stats.containment_ns += std.perf.now_ns() - start
+        let hit = inside || (x.count > 0 && y.count > 0 &&
+            descend(a, an, x, b, bn, y, .Crossings, std.Default.default(), mut stats))
+        stats.intersection_ns += std.perf.now_ns() - start
+        if hit || distance.radians == 0.0 { return hit }
+    }
+    let start = std.perf.now_ns()
+    // Look for a close vertex pair before computing perpendiculars.
+    // At a hemisphere or more the open complement of a vertex cap
+    // is convex, so the vertex pairs alone suffice for disjoint arcs.
+    let near = descend(a, an, x, b, bn, y, .Vertices, distance, mut stats) ||
+        ((x.count > 0 || y.count > 0) && distance.radians < PI * 0.5 &&
+            descend(a, an, x, b, bn, y, .Interiors, distance, mut stats))
     stats.distance_ns += std.perf.now_ns() - start
     near
 }
@@ -263,8 +292,10 @@ priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment,
             return slot
         }
     }
+    let start = std.perf.now_ns()
     decode_geometry(mut cache.shapes[slot].geometry, data, false)?
     prepare(mut cache.shapes[slot])
+    stats.decode_ns += std.perf.now_ns() - start
     cache.keys[slot] = ordinal
     stats.probe_decodes += 1
     stats.vertices += cache.shapes[slot].geometry.vertices.len()
@@ -272,7 +303,7 @@ priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment,
 }
 
 priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSegment,
-    a: Shape, at: u64, row: u64, distance: Threshold) -> bool fails { Rejection } {
+    a: Shape, an: [u8], at: u64, row: u64, distance: Threshold) -> bool fails { Rejection } {
     let ordinal = word(part.seg.ordinals, row * 8)
     if ordinal == 0 { fail reject("ordinal") }
     let index = probe_index(part, at)
@@ -288,7 +319,7 @@ priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSeg
     } else {
         cache.bounds[pos] = .Anchor { ordinal, center: b.geometry.vertices[0].p, extent: b.extent }
     }
-    compare_shapes(mut stats, a, b, distance)
+    compare_stored(mut stats, a, an, b, part.seg, row, distance)?
 }
 
 priv fn check_anchors(seg: Segment) fails { Rejection } {
@@ -321,6 +352,7 @@ priv fn eligible_row(cells: [u8], at: u64, rows: u64, mask: [u8], keep: Bits,
 
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
     mut cache: ProbeCache, mut ranges: CellRanges, mut result: JoinResult) fails { Rejection } {
+    let an = stored_nodes(parts[driver.index].seg, driver.row, a)?
     for j in 0..parts.len {
         if parts[j].probe_count == 0 { continue }
         if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
@@ -347,7 +379,8 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                     mark(mut result.seen[j], row)?
                     result.stats.distinct_probes += 1
                 }
-                if compare_probe(mut cache, mut result.stats, parts[j], a, at, row, plan.distance)? {
+                if compare_probe(mut cache, mut result.stats, parts[j], a, an,
+                    at, row, plan.distance)? {
                     record_hit(mut result, plan, driver, probe)?
                     if !plan.pairs && !plan.self_join && plan.return_driver { return }
                 }
@@ -367,7 +400,9 @@ priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { 
                 let row = k * 64 + pending.trailing_zeros()
                 pending = pending & (pending - 1)
                 let driver = Address { index: i, row }
+                let start = std.perf.now_ns()
                 decode_shape(mut a, parts[i].seg, row)?
+                result.stats.decode_ns += std.perf.now_ns() - start
                 result.stats.driver_decodes += 1
                 result.stats.vertices += a.geometry.vertices.len()
                 probe_segments(parts, plan, driver, a, mut cache, mut ranges, mut result)?

@@ -1,0 +1,86 @@
+namespace sphere
+
+priv fn stored_nodes(seg: Segment, row: u64, s: Shape) -> [u8] from { seg } fails { Rejection } {
+    tree_nodes(item(seg.balls, row)?, s.runs.len())?
+}
+
+priv fn local_nodes(s: Shape) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if s.runs.len() != 0 { write_node(mut out, s.geometry, s.runs.view_of()) }
+    move out
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64
+    end: u64
+}
+
+priv fn span(s: Shape, n: Node) -> Span {
+    if n.count == 0 { return Span { start: 0, end: 0 } }
+    Span { start: s.runs[n.first].start, end: s.runs[n.first + n.count - 1].end }
+}
+
+// An edge owns its start vertex. A line must also account for its
+// last vertex. A point has one vertex and no edges.
+priv fn vertex_end(s: Shape, part: Span) -> u64 {
+    if part.end == s.ends.len() { s.geometry.vertices.len() } else { part.end }
+}
+
+priv fn node_ball(s: Shape, nodes: [u8], n: Node) -> Ball {
+    if n.count == 0 { return Ball { center: s.geometry.vertices[0].p, radius: 0.0 } }
+    ball(nodes, n.index)
+}
+
+priv fn separated(a: Ball, b: Ball, chord: f64) -> bool {
+    beyond(a.center, b.center, a.radius + b.radius + chord) && convex(a) && convex(b)
+}
+
+priv fn split_left(a: Shape, x: Node, u: Ball, b: Shape, y: Node, v: Ball) -> bool {
+    if x.count <= 1 { return false }
+    if y.count <= 1 { return true }
+    let r = span(a, x)
+    let s = span(b, y)
+    if r.end - r.start == s.end - s.start { return u.radius >= v.radius }
+    r.end - r.start > s.end - s.start
+}
+
+@derive(Copy)
+priv enum Pass {
+    Crossings,
+    Vertices,
+    Interiors,
+}
+
+// Split one side at a time. The two visits partition the original
+// product of edge runs. Only an exact test at a leaf can return true.
+priv fn descend(a: Shape, an: [u8], x: Node, b: Shape, bn: [u8], y: Node,
+    pass: Pass, distance: Threshold, mut stats: JoinStats) -> bool {
+    let u = node_ball(a, an, x)
+    let v = node_ball(b, bn, y)
+    stats.ball_pairs += 1
+    if separated(u, v, distance.chord) {
+        stats.ball_rejects += 1
+        return false
+    }
+    if x.count <= 1 && y.count <= 1 {
+        stats.leaf_pairs += 1
+        let r = span(a, x)
+        let s = span(b, y)
+        return match pass {
+            .Crossings => crossing(a, r, b, s, mut stats.edge_pairs)
+            .Vertices => near_vertices(a, r, b, s, distance, mut stats)
+            .Interiors => near_arcs(a, r, b, s, distance, mut stats) ||
+                near_arcs(b, s, a, r, distance, mut stats)
+        }
+    }
+    if split_left(a, x, u, b, y, v) {
+        let (l, r) = children(x)
+        descend(a, an, l, b, bn, y, pass, distance, mut stats) ||
+            descend(a, an, r, b, bn, y, pass, distance, mut stats)
+    } else {
+        let (l, r) = children(y)
+        descend(a, an, x, b, bn, l, pass, distance, mut stats) ||
+            descend(a, an, x, b, bn, r, pass, distance, mut stats)
+    }
+}

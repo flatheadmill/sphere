@@ -62,8 +62,8 @@ priv struct Ball {
 // Such a cap contains the whole minor arc between any two members.
 priv fn convex(b: Ball) -> bool {
     let size = dot(b.center, b.center)
-    size.is_finite() && size <= 3.0 && b.radius >= 0.0 &&
-        b.radius * b.radius + PAD < 1.0 + size
+    size > 0.0 && size <= 3.0 && b.radius >= 0.0 &&
+        b.radius * b.radius + PAD < 1.0 + size && (size.sqrt() - 1.0).abs() <= b.radius + PAD
 }
 
 priv fn fit(g: Geometry, runs: [Run]) -> Ball {
@@ -88,7 +88,7 @@ priv fn fit(g: Geometry, runs: [Run]) -> Ball {
     let b = Ball { center, radius: far.sqrt() + PAD }
     if convex(b) { return b }
     // Admission puts every vertex within one chord unit of the anchor.
-    Ball { center: g.vertices[0].p, radius: 1.0 + PAD }
+    Ball { center: g.vertices[0].p, radius: reach(g) }
 }
 
 priv fn write_node(mut out: std.bytes.Bytes, g: Geometry, runs: [Run]) {

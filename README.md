@@ -592,7 +592,16 @@ after property filtering. These counts include repeated visits.
 Compare `probe_decodes` with `distinct_probes` to see how often a feature
 had to be decoded again. A saved box for intersection or a saved cap for
 positive distance can reject a pair without a decode (`bounds_hits`).
-The `comparisons` count covers pairs that pass the cheap bounds.
+The `comparisons` count covers pairs that pass those bounds. The root
+balls can still exclude a pair (`root_rejects`). To compare edges, the
+search descends both trees, splitting the side with more edges first.
+Each pass counts the node pairs visited (`ball_pairs`), the pairs set
+aside as too far apart (`ball_rejects`) and the remaining pairs of runs
+(`leaf_pairs`). These are counts of work, not distinct feature pairs.
+
+The absence of an edge crossing does not rule out containment. The
+search still tests a point from each component against the other area.
+For distance it checks the vertices before looking for perpendiculars.
 `edge_pairs` counts arc pairs tested for intersection. Of the `vertex_pairs`
 and `vertex_arcs` visited for distance, chord bounds leave `point_angles`
 to measure and `wedge_tests` to locate perpendicular feet. Only feet inside
@@ -603,7 +612,10 @@ geometry happens earlier and has its own `prepare_ns`. `probe_setup_ns`
 times the scan that prepares the probe postings. `traversal_ns` times the
 search from the driving rows, including collecting matches. Within that
 search, `ranges_ns` times cell traversal, `intersection_ns` the intersection
-predicate and `distance_ns` the additional distance work.
+predicate and `distance_ns` the additional distance work. The intersection
+time includes `containment_ns` for point and component tests. The
+`decode_ns` timer counts decoding and preparing the driving and probe
+geometries during traversal.
 The `matches` counter in `stats` counts successful tests, not distinct rows.
 Row searches may stop testing a row once it has a partner. Use `total` for
 the size of the requested result. The time `ns` includes selection, search

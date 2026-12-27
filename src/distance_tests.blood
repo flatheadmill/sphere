@@ -12,12 +12,16 @@ priv fn sample(points: [V]) -> Shape {
 
 priv fn adjacent(a: Shape, b: Shape, d: f64) -> bool {
     let stats: JoinStats = std.Default.default()
+    let an = local_nodes(a)
+    let bn = local_nodes(b)
     let less = angular_threshold(std.f64.from_bits(d.to_bits() - 1))
     let more = angular_threshold(std.f64.from_bits(d.to_bits() + 1))
-    !compare_shapes(mut stats, a, b, less) && !compare_shapes(mut stats, b, a, less) &&
-        compare_shapes(mut stats, a, b, angular_threshold(d)) &&
-        compare_shapes(mut stats, b, a, angular_threshold(d)) &&
-        compare_shapes(mut stats, a, b, more) && compare_shapes(mut stats, b, a, more)
+    !compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, less) &&
+        !compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, less) &&
+        compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, angular_threshold(d)) &&
+        compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, angular_threshold(d)) &&
+        compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, more) &&
+        compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, more)
 }
 
 test "the angle retains a hemisphere and the last step to pi" {
@@ -80,4 +84,86 @@ test "a short edge still has an interior" {
         assert (d - h).abs() < 1e-15
         assert adjacent(sample([x]), sample([a, b]), d)
     }
+}
+
+test "distance is inclusive at a shared vertex and at the end of a line" {
+    for count in [17u64, 18, 33, 34] {
+        let points: Vec<V> = []
+        for i in 0..count {
+            let x = (i.to_f64() - 16.0) * 0.1
+            points.push(position(x, x.abs())?.p)
+        }
+        let line = sample(points.view_of())
+        let p = position(0.0, -0.1)?.p
+        assert adjacent(sample([p]), line, point_angle(p, points[16]))
+        let x = (count.to_f64() - 17.0) * 0.1
+        let q = position(x + 0.2, x)?.p
+        assert adjacent(sample([q]), line, point_angle(q, points[count - 1]))
+    }
+}
+
+test "the closest point is inside the closing edge of the last run" {
+    let area = shape()
+    area.geometry.kind = AREA
+    for i in 0..16 { area.geometry.vertices.push(position(i.to_f64(), 0.0)?) }
+    area.geometry.vertices.push(position(0.0, 5.0)?)
+    area.geometry.rings.push(Ring { start: 0, end: 17, shell: true })
+    topology(area.geometry)?
+    prepare(mut area)
+    let a = area.geometry.vertices[16].p
+    let b = area.geometry.vertices[0].p
+    let p = position(-0.125, 2.0)?.p
+    let n = twice_normal(a, b)
+    assert adjacent(sample([p]), area, interior_angle(a, b, p, dot(n, n).sqrt(), unit(n)))
+}
+
+test "every distance operand occurs once when no ball can reject" {
+    let points: Vec<V> = []
+    for i in 0..50 { points.push(position(0.01 * i.to_f64(), 1.0)?.p) }
+    let a = sample(points.view_of())
+    for i in 0..34 { points[i] = position(0.01 * i.to_f64(), 2.0)?.p }
+    let b = sample(points.view_of()[0..34])
+    let stats: JoinStats = std.Default.default()
+    let d = angular_threshold(0.001)
+    // Give every node a common cap, forcing every pair to the leaves.
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..7 {
+        bytes.push_u64_le(1.0f64.to_bits())
+        bytes.push_u64_le(0)
+        bytes.push_u64_le(0)
+        bytes.push_u64_le(0.5f64.to_bits())
+    }
+    assert !compare_shapes(mut stats, a, bytes.view_of(), b, bytes.view_of()[0..160], false, d)
+    assert stats.edge_pairs == 49 * 33
+    assert stats.vertex_pairs == 50 * 34
+    assert stats.vertex_arcs == 49 * 34 + 50 * 33
+    assert stats.leaf_pairs == 3 * 4 * 3
+    let an = local_nodes(a)
+    let bn = local_nodes(b)
+    let direct: JoinStats = std.Default.default()
+    let r = Span { start: 0, end: 49 }
+    let s = Span { start: 0, end: 33 }
+    for angle in [0.0f64, 0.001, 0.017, 0.018, 1.0, PI * 0.5] {
+        let limit = angular_threshold(angle)
+        let hit = near_vertices(a, r, b, s, limit, mut direct) ||
+            near_arcs(a, r, b, s, limit, mut direct) || near_arcs(b, s, a, r, limit, mut direct)
+        assert compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, limit) == hit
+        assert compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, limit) == hit
+    }
+}
+
+test "the last arc can come closer than a hemisphere" {
+    let pole = position(0.0, 90.0)?.p
+    let points: Vec<V> = []
+    for i in 0..17 { points.push(position(i.to_f64() - 26.0, 0.0)?.p) }
+    points.push(position(10.0, 0.0)?.p)
+    assert adjacent(sample([pole]), sample(points.view_of()), PI * 0.5)
+    let a = position(-10.0, 0.00001)?.p
+    let b = position(10.0, 0.00001)?.p
+    points[16] = a
+    points[17] = b
+    let n = twice_normal(a, b)
+    let d = interior_angle(a, b, pole, dot(n, n).sqrt(), unit(n))
+    assert d < point_angle(pole, a) && point_angle(pole, a) < PI * 0.5
+    assert adjacent(sample([pole]), sample(points.view_of()), d)
 }

@@ -301,9 +301,9 @@ priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
         work.stats.candidates += 1
         mark(mut rows, row)?
     }
-    if window is .Intersects { literal, .. } {
+    if window is .Intersects { literal, nodes, .. } {
         let bound = plan.request.max_candidates
-        let hits = literal_rows(seg, mask, rows, literal, bound, mut spatial_work)?
+        let hits = literal_rows(seg, mask, rows, literal, nodes.view_of(), bound, mut spatial_work)?
         // Probe counts cover all segments visited so far.
         work.stats.geometry_decodes = spatial_work.probes.probe_decodes
         work.stats.candidates = spatial_work.probes.matches
@@ -340,13 +340,14 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
     let keys: Vec<Vec<u8>> = []
     let stored = shape()
     let spatial = bits(0)
-    if plan.window is .Intersects { literal, .. } &&
+    if plan.window is .Intersects { literal, nodes, .. } &&
         (plan.text is .Some(_) || plan.exact.len() > 0 ||
             plan.ranges.len() > 0 || plan.scopes.len() > 0) {
         // A property miss could hide a missed intersection. Check the
         // unrestricted spatial result as well as the combined answer.
         let spatial_work: LiteralWork = std.Default.default()
-        spatial = literal_rows(seg, mask, bits(0), literal, std.u64.MAX, mut spatial_work)?
+        spatial = literal_rows(seg, mask, bits(0), literal, nodes.view_of(),
+            std.u64.MAX, mut spatial_work)?
     }
     let stats: TextStats = std.Default.default()
     for row in 0..seg.rows {
@@ -421,15 +422,16 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         // expanded across the directory. Only the row count is local.
         if plan.text is .Some(t) {
             keep = candidate_rows(mut work, t, seg, mask, keep, plan.window, mut spatial_work)?
-        } else if plan.window is .Intersects { literal, .. } {
-            keep = literal_rows(seg, mask, keep, literal, std.u64.MAX, mut spatial_work)?
+        } else if plan.window is .Intersects { literal, nodes, .. } {
+            keep = literal_rows(seg, mask, keep, literal, nodes.view_of(),
+                std.u64.MAX, mut spatial_work)?
         } else if plan.window is .Cap { cap: q } {
             filter_cap(mut keep, seg, q, mut stats.geometry_decodes)?
         }
         rows.push(move keep)
     }
     if work.excess_rows { fail reject("text_candidates") }
-    if plan.window is .Intersects { literal, prepare_ns } {
+    if plan.window is .Intersects { literal, prepare_ns, .. } {
         stats.literal = .Some(literal_stats(literal, prepare_ns, spatial_work))
     }
     if plan.text is .Some(t) {

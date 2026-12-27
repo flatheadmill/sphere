@@ -111,3 +111,94 @@ with tempfile.TemporaryDirectory() as tmp:
     del trees[1]
     assert trees == read_trees(db)
     print("edge runs, arc coverage and tree copies after deletion passed")
+
+
+def line(coords):
+    return dict(type="LineString", coordinates=coords)
+
+
+def circle(n, x, scale):
+    return [[x + u * scale, v * scale] for u, v in ring(n, 0)]
+
+
+def check_pairs(db, cases):
+    for i, (a, b, intersects) in enumerate(cases):
+        x, y = 2*i + 1, 2*i + 2
+        for drive in ("left", "right"):
+            q = dict(left=dict(path=["key"], eq=x), right=dict(path=["key"], eq=y),
+                     drive=drive, relation="intersects")
+            for request in (q, dict(q, relation="within", distance=dict(value=0, unit="rad"))):
+                answer = run("db", db, "join", data=request)
+                found = [(p["left"]["ordinal"], p["right"]["ordinal"]) for p in answer["matches"]]
+                assert found == ([(x, y)] if intersects else []), (i, request, found)
+        for shape, expected in [(a, y), (b, x)]:
+            answer = run("db", db, "verify", data=dict(intersects=shape, limit=1000))
+            assert (expected in [p["ordinal"] for p in answer["matches"]]) == intersects
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    folder = Path(tmp)
+    db = folder / "index"
+    run("init", db)
+    # Cross a cube face, once at a shared vertex and once inside an edge.
+    east = [[29 + i, 0] for i in range(34)]
+    cases = []
+    for x in [45, 45.5, 61.5, 62, 62.5]:
+        north = [[x, i - (16 if x in (45, 62) else 16.5)] for i in range(34)]
+        for a in [east, east[::-1]]:
+            cases.append((line(a), line(north), x <= 62))
+    shell = circle(65, 0, 4)
+    hole = circle(33, 0, 2)[::-1]
+    island = circle(17, 0, 0.5)
+    for k in (0, 15, 16, 32):
+        rotated = shell[k:-1] + shell[:k+1]
+        region = dict(type="MultiPolygon", coordinates=[[rotated, hole], [island]])
+        cases += [(region, line([[0, 0], [0.1, 0.1]]), True),
+                  (region, line([[1, 0], [1, 0.1]]), False),
+                  (region, line([[3, 0], [3, 0.1]]), True),
+                  (region, line([[-6, 1], [6, 1]]), True)]
+    # The only contact lies on the last edge of a 17-edge ring.
+    boundary = [[x, 0] for x in range(16)] + [[0, 5], [0, 0]]
+    cases.append((dict(type="MultiPolygon", coordinates=[[boundary]]),
+                  line([[-2, 2], [1, 2]]), True))
+    source = folder / "features"
+    with source.open("wb") as out:
+        for i, shape in enumerate((s for a, b, _ in cases for s in (a, b)), 1):
+            out.write(b'\x1e' + json.dumps(dict(type="Feature", geometry=shape,
+                                               properties=dict(key=i))).encode() + b'\n')
+    assert run("db", db, "add", source, "features", "17")["rejected"] == 0
+    check_pairs(db, cases)
+    run("db", db, "merge")
+    run("db", db, "audit")
+    check_pairs(db, cases)
+    print("shared vertices, ring closures, islands and crossings passed")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    folder = Path(tmp)
+    db = folder / "proximity"
+    run("init", db)
+    shell = [[-5, -5], [5, -5], [5, 6], [-5, 6], [-5, -5]]
+    hole = [[-i * 0.2, 0] for i in range(16)] + [[0, 4], [0, 0]]
+    polygon = dict(type="MultiPolygon", coordinates=[[shell, hole]])
+    equator = line([[i - 16, 0] for i in range(34)])
+    meridian = line([[180, i - 16] for i in range(34)])
+    pairs = [(polygon, [-0.1, 1]), (equator, [17.1, 0]),
+             (equator, [0.5, 0.1]), (meridian, [-179.9, 0.5])]
+    source = folder / "features"
+    with source.open("wb") as out:
+        for i, (shape, p) in enumerate(pairs):
+            for side, g in enumerate((shape, dict(type="Point", coordinates=p))):
+                row = dict(type="Feature", properties=dict(key=2*i+side), geometry=g)
+                out.write(b'\x1e' + json.dumps(row).encode() + b'\n')
+    assert run("db", db, "add", source, "features", "3")["rejected"] == 0
+    for i in range(len(pairs)):
+        for drive in ("left", "right"):
+            for degrees, count in [(0.09, 0), (0.11, 1)]:
+                q = dict(left=dict(path=["key"], eq=2*i), right=dict(path=["key"], eq=2*i+1),
+                         drive=drive, relation="within", distance=dict(value=degrees, unit="deg"))
+                response = run("db", db, "join", data=q)
+                assert response["total"] == count, (i, q, response)
+                if count and i != 1:
+                    assert response["stats"]["interior_angles"] > 0
+    print("positive distance across leaves, a closing edge and the date line passed")

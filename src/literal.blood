@@ -3,7 +3,7 @@ namespace sphere
 priv enum Window {
     All,
     Cap { cap: Cap },
-    Intersects { literal: Shape, prepare_ns: u64 },
+    Intersects { literal: Shape, nodes: std.bytes.Bytes, prepare_ns: u64 },
 }
 
 priv fn literal_window(n: std.json.DocNode) -> Window fails { Rejection } {
@@ -13,7 +13,8 @@ priv fn literal_window(n: std.json.DocNode) -> Window fails { Rejection } {
     topology(literal.geometry)?
     if literal.geometry.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
     prepare(mut literal)
-    .Intersects { literal: move literal, prepare_ns: std.perf.now_ns() - start }
+    let nodes = local_nodes(literal)
+    .Intersects { literal: move literal, nodes: move nodes, prepare_ns: std.perf.now_ns() - start }
 }
 
 @derive(Default)
@@ -42,9 +43,14 @@ priv struct LiteralStats {
     cap_rejects: u64
     box_rejects: u64
     comparisons: u64
+    root_rejects: u64
+    ball_pairs: u64
+    ball_rejects: u64
+    leaf_pairs: u64
     edge_pairs: u64
     matches: u64
     ranges_ns: u64
+    containment_ns: u64
     intersection_ns: u64
 }
 
@@ -57,6 +63,8 @@ priv fn literal_stats(literal: Shape, prepare_ns: u64, work: LiteralWork) -> Lit
         range_postings: work.range_postings, ranges: s.ranges,
         candidates: s.candidates, live_candidates: s.live_candidates, eligible: s.eligible,
         geometry_decodes: s.probe_decodes, cap_rejects: s.cap_rejects, box_rejects: s.box_rejects,
+        root_rejects: s.root_rejects, ball_pairs: s.ball_pairs, ball_rejects: s.ball_rejects,
+        leaf_pairs: s.leaf_pairs, containment_ns: s.containment_ns,
         comparisons: s.comparisons, edge_pairs: s.edge_pairs, matches: s.matches,
         ranges_ns: s.ranges_ns, intersection_ns: s.intersection_ns
     }
@@ -80,11 +88,11 @@ priv fn direct_size(t: Table, keep: Bits, selected: u64, budget: u64)
     .Some(size)
 }
 
-priv fn test_literal(seg: Segment, row: u64, literal: Shape, mut stored: Shape,
+priv fn test_literal(seg: Segment, row: u64, literal: Shape, nodes: [u8], mut stored: Shape,
     mut found: Bits, mut stats: JoinStats) fails { Rejection } {
     stats.probe_decodes += 1
     decode_shape(mut stored, seg, row)?
-    if compare_shapes(mut stats, literal, stored, std.Default.default()) {
+    if compare_stored(mut stats, literal, nodes, stored, seg, row, std.Default.default())? {
         if has(found, row) { fail reject("join_postings") }
         mark(mut found, row)?
         stats.matches += 1
@@ -92,7 +100,7 @@ priv fn test_literal(seg: Segment, row: u64, literal: Shape, mut stored: Shape,
 }
 
 priv fn literal_rows(seg: Segment, mask: [u8], keep: Bits, literal: Shape,
-    bound: u64, mut work: LiteralWork) -> Bits fails { Rejection } {
+    nodes: [u8], bound: u64, mut work: LiteralWork) -> Bits fails { Rejection } {
     check_anchors(seg)?
     let found = bits(seg.rows)
     let selected = count_rows(keep)
@@ -126,7 +134,7 @@ priv fn literal_rows(seg: Segment, mask: [u8], keep: Bits, literal: Shape,
                 let row = 64 * i + pending.trailing_zeros()
                 pending = pending & (pending - 1)
                 if masked(mask, row) { continue }
-                test_literal(seg, row, literal, mut stored, mut found, mut work.probes)?
+                test_literal(seg, row, literal, nodes, mut stored, mut found, mut work.probes)?
                 if work.probes.matches > bound { return move found }
             }
         }
@@ -138,7 +146,7 @@ priv fn literal_rows(seg: Segment, mask: [u8], keep: Bits, literal: Shape,
             for at in span.start..span.end {
                 let .Some(row) = eligible_row(seg.cells, at, seg.rows, mask, keep, mut work.probes)?
                     else { continue }
-                test_literal(seg, row, literal, mut stored, mut found, mut work.probes)?
+                test_literal(seg, row, literal, nodes, mut stored, mut found, mut work.probes)?
                 if work.probes.matches > bound { return move found }
             }
         }

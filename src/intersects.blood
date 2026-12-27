@@ -21,18 +21,20 @@ priv struct Shape {
     bounds: ChartBox
     points: Vec<V>
     ends: Vec<u64>
+    runs: Vec<Run>
 }
 
 priv fn shape() -> Shape {
     Shape {
         geometry: empty_geometry(), axis: 0, extent: 0.0,
-        bounds: std.Default.default(), points: [], ends: []
+        bounds: std.Default.default(), points: [], ends: [], runs: []
     }
 }
 
 priv fn prepare(mut s: Shape) {
     s.axis = face(s.geometry.vertices[0].p)
     s.extent = reach(s.geometry)
+    edge_runs(mut s.runs, s.geometry, s.geometry.vertices.len())
     s.points.clear()
     s.ends.clear()
     for i in 0..s.geometry.vertices.len() {
@@ -117,14 +119,23 @@ priv fn contains_sample(area: Shape, other: Geometry) -> bool {
     false
 }
 
-priv fn intersects(a: Shape, b: Shape, mut edge_pairs: u64) -> bool {
+priv fn sample_hit(a: Shape, b: Shape) -> bool {
     if a.geometry.kind == POINT { return contains_point(b, a.geometry.vertices[0].p) }
     if b.geometry.kind == POINT { return contains_point(a, b.geometry.vertices[0].p) }
-    if contains_sample(a, b.geometry) || contains_sample(b, a.geometry) { return true }
-    for i in 0..a.ends.len() {
+    contains_sample(a, b.geometry) || contains_sample(b, a.geometry)
+}
+
+// Verification visits the full product without consulting either tree.
+priv fn intersects(a: Shape, b: Shape, mut edge_pairs: u64) -> bool {
+    sample_hit(a, b) || crossing(a, Span { start: 0, end: a.ends.len() },
+        b, Span { start: 0, end: b.ends.len() }, mut edge_pairs)
+}
+
+priv fn crossing(a: Shape, r: Span, b: Shape, s: Span, mut edge_pairs: u64) -> bool {
+    for i in r.start..r.end {
         let u = a.geometry.vertices[i].p
         let v = a.geometry.vertices[a.ends[i]].p
-        for j in 0..b.ends.len() {
+        for j in s.start..s.end {
             edge_pairs += 1
             if arcs_meet(a.axis, u, v, b.axis, b.geometry.vertices[j].p,
                 b.geometry.vertices[b.ends[j]].p) { return true }
