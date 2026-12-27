@@ -30,8 +30,8 @@ def build():
     assert original.count("std.sys.Host, Quiet") == 1
     command = "} else { run(args)? }"
     assert original.count(command) == 1
-    original = original.replace(command, r"""} else if args.len() == 3 && args[0] == "twins" {
-                provide { std.tasks.PoolTasks } { check_twins(args[1], args[2])? }
+    original = original.replace(command, r"""} else if args.len() == 4 && args[0] == "twins" {
+                provide { std.tasks.PoolTasks } { check_twins(args[1], args[2], args[3])? }
                 std.sys.Stdio.write_out("true\n")?
             } else { run(args)? }""")
     entry.write_text(original.replace("std.sys.Host, Quiet", "std.sys.Host, Faults, Pause"))
@@ -216,18 +216,26 @@ def twin_snapshots():
     (work / "twins-config").write_text(json.dumps(settings))
     feature = dict(type="Feature", properties=dict(s="yes", v=[1, 0]),
                    geometry=dict(type="Point", coordinates=[0, 0]))
-    (work / "twins-input").write_bytes((b"\x1e" + json.dumps(feature).encode() + b"\n") * 2048)
+    match = b"\x1e" + json.dumps(feature).encode() + b"\n"
+    feature["properties"]["v"] = [0, 0]
+    closest = b"\x1e" + json.dumps(feature).encode() + b"\n"
+    feature["properties"]["s"] = "no"
+    miss = b"\x1e" + json.dumps(feature).encode() + b"\n"
+    (work / "twins-input").write_bytes((closest + match * 510 + miss) * 4)
     sources = []
     for name, first in [("twins-a", 1), ("twins-b", 2)]:
         finish(launch(("init", name, "twins-config")))
         finish(launch(("db", name, "add", "twins-input", "token", "512")))
+        if name == "twins-a":
+            shutil.copytree(work / name, work / "fork")
+            finish(launch(("db", "fork", "delete"), list(range(512, 2049, 512))))
         finish(launch(("db", name, "delete"), list(range(first, 2049, 512))))
         inv = finish(launch(("db", name, "inspect")))
         assert [e["deleted"] for e in inv["entries"]] == [1] * 4
         sources.append([(work / name / f"sphere.{inv['directory']}.{e['file']['key']}").read_bytes()
                         for e in inv["entries"]])
     assert sources[0] == sources[1]
-    with paused("mapped", "twins", "twins-a", "twins-b", BLOOD_THREADS="4") as p:
+    with paused("mapped", "twins", "twins-a", "twins-b", "fork", BLOOD_THREADS="4") as p:
         finish(launch(("db", "twins-a", "delete"), list(range(2, 2049, 512))))
         gc = finish(launch(("db", "twins-a", "gc", "apply")))
         assert len(gc["unreferenced"]) == 4

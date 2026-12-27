@@ -24,13 +24,15 @@ priv fn close_query(move pinned: QuerySnapshot) {
 }
 
 // Row numbers have meaning only inside this pinned directory generation,
-// immutable segment and declared domain. The generation also binds liveness.
+// immutable segment and declared domain. Copies can diverge at equal
+// generations, so include the already validated deletion mask stamp.
 @derive(Copy, Eq)
 priv struct DomainId {
     directory: u64
     generation: u64
     key: u64
     stamp: u64
+    mask_stamp: u64
     domain: u64
     rows: u64
 }
@@ -58,7 +60,7 @@ priv fn root_id(pinned: QuerySnapshot, i: u64) -> DomainId {
     let inv = pinned.inv
     let e = inv.entries[i]
     DomainId { directory: inv.directory, generation: inv.generation, key: e.file.key,
-        stamp: e.file.stamp, domain: 0, rows: e.rows }
+        stamp: e.file.stamp, mask_stamp: e.mask.stamp, domain: 0, rows: e.rows }
 }
 
 priv fn domain_reader(pinned: QuerySnapshot, i: u64)
@@ -149,16 +151,17 @@ priv fn scan_root_vectors(mut top: VectorTop, reader: DomainReader, field: u64,
 }
 
 test "equal-sized bitsets do not transfer across domains, segments or generations" {
-    let id = DomainId { directory: 1, generation: 2, key: 3, stamp: 4, domain: 0, rows: 5 }
+    let id = DomainId { directory: 1, generation: 2, key: 3, stamp: 4, mask_stamp: 0, domain: 0, rows: 5 }
     let keep = DomainRows { id, rows: bits(5) }
     mark(mut keep.rows, 3)?
-    for i in 0..5 {
+    for i in 0..6 {
         let other = id
         if i == 0 { other.domain = 1 }
         if i == 1 { other.key += 1 }
         if i == 2 { other.generation += 1 }
         if i == 3 { other.directory += 1 }
         if i == 4 { other.stamp += 1 }
+        if i == 5 { other.mask_stamp += 1 }
         assert try {
             intersect_domain(mut keep, DomainRows { id: other, rows: bits(5) })?
             false
@@ -187,7 +190,7 @@ test "only live eligible roots of this pinned reader may enter exact scanning" {
     seal_domains(mut b, config, 2, leaves.view_of())?
     let data = assemble(b, 27, 0, config, 6)
     let seg = open_segment(data, false)?
-    let id = DomainId { directory: 1, generation: 2, key: 3, stamp: seg.stamp, domain: 0, rows: 1 }
+    let id = DomainId { directory: 1, generation: 2, key: 3, stamp: seg.stamp, mask_stamp: 0, domain: 0, rows: 1 }
     let mask: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
     let deleted = DomainReader { root: id, seg: move seg, mask: mask[0..8] }
     let live = DomainReader { root: id, seg: open_segment(data, false)?, mask: mask[0..0] }

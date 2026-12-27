@@ -172,7 +172,7 @@ priv fn property_rows(reader: DomainReader, plan: Selector, mut stats: Selection
 }
 
 test "equal counts cannot hide a column and posting membership disagreement" {
-    let id = DomainId { directory: 1, generation: 2, key: 3, stamp: 4, domain: 0, rows: 2 }
+    let id = DomainId { directory: 1, generation: 2, key: 3, stamp: 4, mask_stamp: 0, domain: 0, rows: 2 }
     let selected = DomainRows { id, rows: bits(2) }
     let expected = bits(2)
     mark(mut selected.rows, 0)?

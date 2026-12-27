@@ -36,12 +36,15 @@ priv fn reject_crossed(reader: DomainReader, other: DomainRows) fails { Rejectio
     assert top.best.len() == 0
 }
 
-priv fn check_twins(a: str, b: str) needs { std.sys.Fs, Events, std.tasks.Tasks }
+priv fn check_twins(a: str, b: str, copy: str) needs { std.sys.Fs, Events, std.tasks.Tasks }
     fails { Rejection, std.sys.IoError, std.os.Errno } {
     let old = query_snapshot(a)?
     defer close_query(move old)
     let twin = query_snapshot(b)?
     defer close_query(move twin)
+    let forked = query_snapshot(copy)?
+    defer close_query(move forked)
+    assert old.inv.directory == forked.inv.directory && old.inv.generation == forked.inv.generation
     Events.phase("mapped")?
     let fresh = query_snapshot(a)?
     defer close_query(move fresh)
@@ -51,9 +54,10 @@ priv fn check_twins(a: str, b: str) needs { std.sys.Fs, Events, std.tasks.Tasks 
     let doc = std.json.Doc.new()
     parse(mut doc, r#"{"path":["s"],"eq":"yes"}"#)?
     let plan = selector(old.inv, doc.root(), fields, false)?
-    let left = twin_selection(old, plan, 2, 511)?
-    let right = twin_selection(twin, plan, 1, 511)?
-    let next = twin_selection(fresh, plan, 3, 510)?
+    let left = twin_selection(old, plan, 2, 510)?
+    let right = twin_selection(twin, plan, 1, 510)?
+    let next = twin_selection(fresh, plan, 3, 509)?
+    let branch = twin_selection(forked, plan, 1, 511)?
     for i in 0..old.inv.entries.len() {
         let reader = domain_reader(old, i)?
         assert old.inv.entries[i].file == twin.inv.entries[i].file
@@ -61,6 +65,12 @@ priv fn check_twins(a: str, b: str) needs { std.sys.Fs, Events, std.tasks.Tasks 
         assert old.inv.entries[i].mask.stamp != twin.inv.entries[i].mask.stamp
         assert left.rows[i].rows.words[0] != right.rows[i].rows.words[0]
         reject_crossed(reader, right.rows[i])?
+        // The copy deleted a nonmatch. Every old hit is live in the copy,
+        // but transferring those hits would silently lose its first match.
+        assert old.inv.entries[i].file == forked.inv.entries[i].file
+        assert old.inv.entries[i].mask.stamp != forked.inv.entries[i].mask.stamp
+        reject_crossed(domain_reader(forked, i)?, left.rows[i])?
+        reject_crossed(reader, branch.rows[i])?
         // A subset of the old live rows. A liveness check alone would pass.
         reject_crossed(reader, next.rows[i])?
         reject_crossed(domain_reader(fresh, i)?, left.rows[i])?
