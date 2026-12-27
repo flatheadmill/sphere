@@ -470,6 +470,46 @@ The extra work of `verify` is not included. It compares the supplied
 geometry directly with every live geometry, even those that fail other
 conditions.
 
+### Distance from a supplied geometry
+
+Use `within` to find Features at most a given distance from a Point,
+LineString or MultiPolygon. For example, to find everything within
+200 feet of a path in a directory with a declared radius:
+
+```json
+{
+  "within": {
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [[-103.25, 44.08], [-103.24, 44.07]]
+    },
+    "distance": {"value": 200, "unit": "ft"}
+  }
+}
+```
+
+One point of the Feature is enough. A road need not stay within
+200 feet for its entire length. Intersection and containment count
+at distance zero. The [join distance rules](#spatial-joins) apply.
+Use this condition in place of a cap or `intersects`, alone or with
+the same property and text conditions. A join may use it on either
+side, independently of the relation between the two sides.
+
+The search can accept a range of anchors before reading any geometry.
+To reject the range it allows for the full reach of the Features.
+For the remaining rows it compares trees of edge runs and reads
+individual vertices as needed. The `verify` command also compares
+the complete geometries without either tree.
+
+The `within` counts report work before the output limit. The `bulk` and
+`rejected` counts cover whole posting ranges before property and deletion
+filters. The `rim` count covers the individual live rows tested, including
+`direct` rows from small selections. Of these, `root_hits` and
+`root_rejects` need only the stored bounding ball. The rest open
+geometry `headers`. The `vertices` count includes repeated reads.
+With text, the candidate limit applies after the distance test and
+before checking the original strings.
+
 ### Spatial joins
 
 Find pairs of schools and school buildings that intersect. Touching at
@@ -521,7 +561,7 @@ the angle suggested by the input degrees.
 
 Supply an object or an array of objects. Each request needs `relation` and
 `left`. Each side accepts exact conditions, text, numeric ranges,
-group tests, `intersects` or a combination of these. Neither side takes a
+group tests and either `intersects` or `within`. Neither side takes a
 cap, a limit or a request for Features. The join applies its limit to
 the output, not the inputs.
 A row never matches itself. Distinct rows may have the same `id`.
@@ -547,7 +587,8 @@ The supplied geometry selects complete features before the text
 candidate limit on that side applies. A `within` distance applies only
 to the stored pair. It does not enlarge either selection. The response
 reports the work of each supplied geometry under `left_intersects` or
-`right_intersects`. A self join selects once and reports only the left
+`right_intersects`, or under `left_within` or `right_within` for distance.
+A self join selects once and reports only the left
 selection.
 
 * With both conditions, each pair has a `left` and a `right` match in the

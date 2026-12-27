@@ -52,6 +52,7 @@ priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.
     let fields = property_fields(inv.numeric, inv.groups)?
     if request.get("text") is .Some(_) || request.get("range") is .Some(_) ||
         request.get("exists") is .Some(_) || request.get("exact") is .Some(_) ||
+        request.get("within") is .Some(_) ||
         request.get("ranges") is .Some(_) || request.get("intersects") is .Some(_) ||
         (request.get("path") is .Some(_) && request.get("center") is .None) {
         unique_keys(request)?

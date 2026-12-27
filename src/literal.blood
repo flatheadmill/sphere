@@ -2,8 +2,19 @@ namespace sphere
 
 priv enum Window {
     All,
+    Within { query: Band, prepare_ns: u64 },
     Cap { cap: Cap },
     Intersects { literal: Shape, nodes: std.bytes.Bytes, prepare_ns: u64 },
+}
+
+priv fn within_window(n: std.json.DocNode, model: Option<DistanceModel>) -> Window
+    fails { Rejection } {
+    let start = std.perf.now_ns()
+    let .Some(geometry) = n.get("geometry") else { fail reject("within_geometry") }
+    let .Some(d) = n.get("distance") else { fail reject("distance") }
+    if n.len() != 2 { fail reject("within_member") }
+    let query = band(geometry, threshold(d, model)?)?
+    .Within { query: move query, prepare_ns: std.perf.now_ns() - start }
 }
 
 priv fn literal_window(n: std.json.DocNode) -> Window fails { Rejection } {
@@ -19,11 +30,43 @@ priv fn literal_window(n: std.json.DocNode) -> Window fails { Rejection } {
 
 @derive(Default)
 priv struct LiteralWork {
+    within: BandStats
     probes: JoinStats
     cell_segments: u64
     direct_segments: u64
     direct_bytes: u64
     range_postings: u64
+}
+
+@derive(std.Json)
+priv struct WithinStats {
+    prepare_ns: u64
+    cells: u64
+    bulk: u64
+    rejected: u64
+    direct: u64
+    rim: u64
+    root_hits: u64
+    root_rejects: u64
+    headers: u64
+    vertices: u64
+    ball_pairs: u64
+    leaf_pairs: u64
+    edge_pairs: u64
+    vertex_pairs: u64
+    vertex_arcs: u64
+    ray_nodes: u64
+}
+
+priv fn within_stats(w: BandStats) -> WithinStats {
+    let s = w.exact
+    WithinStats {
+        prepare_ns: w.prepare_ns, cells: w.cells, bulk: w.bulk, rejected: w.rejected,
+        direct: w.direct, rim: w.rim, root_hits: w.root_hits, root_rejects: s.root_rejects,
+        headers: w.headers, vertices: s.vertices, ball_pairs: s.ball_pairs,
+        leaf_pairs: s.leaf_pairs, edge_pairs: s.edge_pairs, vertex_pairs: s.vertex_pairs,
+        vertex_arcs: s.vertex_arcs, ray_nodes: w.ray_nodes
+    }
 }
 
 @derive(std.Json)

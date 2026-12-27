@@ -86,6 +86,7 @@ priv struct SelectionStats {
     text: Option<TextStats>
     scopes: Vec<ScopeStats>
     literal: Option<LiteralStats>
+    within: Option<WithinStats>
     geometry_decodes: u64
 }
 
@@ -144,7 +145,12 @@ priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, qu
         count += 1
     }
     let window: Window = .All
-    if n.get("intersects") is .Some(geometry) {
+    if n.get("within") is .Some(condition) {
+        if n.get("center") is .Some(_) || n.get("radians") is .Some(_) ||
+            n.get("intersects") is .Some(_) { fail reject("spatial_condition") }
+        window = within_window(condition, inv.distance)?
+        count += 1
+    } else if n.get("intersects") is .Some(geometry) {
         if n.get("center") is .Some(_) || n.get("radians") is .Some(_) {
             fail reject("spatial_condition")
         }
@@ -283,7 +289,7 @@ priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
     let g = empty_geometry()
     for row in 0..seg.rows {
         if flags[row].to_u64() != plan.required || (keep.size != 0 && !has(keep, row)) { continue }
-        if window is .Intersects { .. } {
+        if window is .Intersects { .. } || window is .Within { .. } {
             mark(mut rows, row)?
             continue
         }
@@ -300,6 +306,13 @@ priv fn candidate_rows(mut work: Expansion, plan: TextPlan, seg: Segment,
         }
         work.stats.candidates += 1
         mark(mut rows, row)?
+    }
+    if window is .Within { query, .. } {
+        let hits = band_search(seg, query, mask, rows, mut spatial_work.within)?
+        work.stats.geometry_decodes = spatial_work.within.headers
+        work.stats.candidates += count_rows(hits)
+        work.excess_rows = work.stats.candidates > plan.request.max_candidates
+        return move hits
     }
     if window is .Intersects { literal, nodes, .. } {
         let bound = plan.request.max_candidates
@@ -340,9 +353,12 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
     let keys: Vec<Vec<u8>> = []
     let stored = shape()
     let spatial = bits(0)
-    if plan.window is .Intersects { literal, nodes, .. } &&
-        (plan.text is .Some(_) || plan.exact.len() > 0 ||
-            plan.ranges.len() > 0 || plan.scopes.len() > 0) {
+    let combined = plan.text is .Some(_) || plan.exact.len() > 0 ||
+        plan.ranges.len() > 0 || plan.scopes.len() > 0
+    if plan.window is .Within { query, .. } && combined {
+        let counters: BandStats = std.Default.default()
+        spatial = band_search(seg, query, mask, bits(0), mut counters)?
+    } else if plan.window is .Intersects { literal, nodes, .. } && combined {
         // A property miss could hide a missed intersection. Check the
         // unrestricted spatial result as well as the combined answer.
         let spatial_work: LiteralWork = std.Default.default()
@@ -366,7 +382,14 @@ priv fn check_membership(plan: Selector, seg: Segment, mask: [u8], rows: Bits,
             property_keys(mut keys, doc.root(), fields)?
             hit = matches_keys(plan.exact.view_of(), plan.ranges.view_of(), keys.view_of())
         }
-        if plan.window is .Intersects { literal, .. } {
+        if plan.window is .Within { query, .. } {
+            decode_shape(mut stored, seg, row)?
+            let direct = direct_band(query, stored)
+            if spatial.size != 0 && direct != has(spatial, row) {
+                fail reject("wrong_distance")
+            }
+            hit = direct && hit
+        } else if plan.window is .Intersects { literal, .. } {
             decode_shape(mut stored, seg, row)?
             let pairs: u64 = 0
             let direct = intersects(literal, stored, mut pairs)
@@ -422,6 +445,8 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         // expanded across the directory. Only the row count is local.
         if plan.text is .Some(t) {
             keep = candidate_rows(mut work, t, seg, mask, keep, plan.window, mut spatial_work)?
+        } else if plan.window is .Within { query, .. } {
+            keep = band_search(seg, query, mask, keep, mut spatial_work.within)?
         } else if plan.window is .Intersects { literal, nodes, .. } {
             keep = literal_rows(seg, mask, keep, literal, nodes.view_of(),
                 std.u64.MAX, mut spatial_work)?
@@ -431,7 +456,10 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         rows.push(move keep)
     }
     if work.excess_rows { fail reject("text_candidates") }
-    if plan.window is .Intersects { literal, prepare_ns, .. } {
+    if plan.window is .Within { prepare_ns, .. } {
+        spatial_work.within.prepare_ns = prepare_ns
+        stats.within = .Some(within_stats(spatial_work.within))
+    } else if plan.window is .Intersects { literal, prepare_ns, .. } {
         stats.literal = .Some(literal_stats(literal, prepare_ns, spatial_work))
     }
     if plan.text is .Some(t) {
@@ -477,7 +505,10 @@ priv fn write_selection_stats(mut out: std.bytes.Bytes, stats: SelectionStats, p
         out.push_str(",\"${prefix}exists\":")
         out.push_str(std.json.encode(stats.scopes))
     }
-    if stats.literal is .Some(s) {
+    if stats.within is .Some(s) {
+        out.push_str(",\"${prefix}within\":")
+        out.push_str(std.json.encode(s))
+    } else if stats.literal is .Some(s) {
         out.push_str(",\"${prefix}intersects\":")
         out.push_str(std.json.encode(s))
     } else if prefix == "" && !stats.single_range && stats.text is .None {

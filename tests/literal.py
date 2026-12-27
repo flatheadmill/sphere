@@ -68,6 +68,10 @@ filtered = dict(intersects=region, exact=[dict(path=["state"], eq="SD")],
                 exists=[dict(path=["tags"], all=[dict(child=k, eq=v) for k, v in park.items()])])
 
 
+def within(g, value=0, unit="rad"):
+    return dict(within=dict(geometry=g, distance=dict(value=value, unit=unit)))
+
+
 def check(deleted):
     selected = [1] if deleted else [1, 2]
     bound = len(selected) + 1
@@ -76,9 +80,29 @@ def check(deleted):
                 dict(intersects=region, text=dict(text, max_candidates=10)),
                 dict(intersects=point(1, 1)), dict(intersects=line([0, 0], [4, 0])),
                 dict(intersects=point(100, -70))]
+    distances = []
+    for request in requests:
+        condition = request.copy()
+        condition.update(within(condition.pop("intersects")))
+        distances.append(condition)
     before, = db("inspect")
     results = db("verify", req=requests)
     again = db("query", req=requests)
+    zero = db("verify", req=distances)
+    for a, b in zip(results, zero, strict=True):
+        assert (a["total"], a["matches"]) == (b["total"], b["matches"])
+        assert "within" in b and "intersects" not in b
+    expanded = dict(distances[1], **within(region, 1.1, "deg"), features=True)
+    wide, = db("verify", req=expanded)
+    assert ordinals(wide) == selected + [3, 4, 8]
+    assert all("feature" in hit for hit in wide["matches"])
+    db("query", req=dict(distances[2], text=dict(text, max_candidates=bound-1)),
+       error="text_candidates")
+    both = dict(relation="intersects", left=distances[2], right=within(point(2, 2)))
+    pairs, = db("join", req=both)
+    assert "left_within" in pairs and "right_within" in pairs
+    assert [(m["left"]["ordinal"], m["right"]["ordinal"])
+            for m in pairs["matches"]] == [(i, 10) for i in selected]
     assert db("inspect") == [before]
     for a, b in zip(results, again, strict=True):
         assert a["total"] == b["total"] and a["matches"] == b["matches"]
@@ -216,6 +240,14 @@ with tempfile.TemporaryDirectory() as temp:
     settings.write_text(json.dumps(config))
     run("init", directory, settings)
     invalid()
+    for extra in [dict(intersects=region), dict(center=[0, 0]), dict(radians=1)]:
+        db("query", req=dict(within(region), **extra), error="spatial_condition")
+    db("query", req=within(region, 200, "ft"), error="distance_unconfigured")
+    db("query", req=within(region, -1), error="distance_value")
+    db("query", req=dict(within=dict(geometry=region)), error="distance")
+    db("query", req=dict(within={}), error="within_geometry")
+    db("query", req=dict(within=dict(within(region)["within"], other=0)), error="within_member")
+    db("query", req=within(point(0, 91)), error="coordinate_range")
     assert db("query", req=dict(intersects=region))[0]["total"] == 0
     with (root / "input").open("wb") as stream:
         for g, p in features:
@@ -257,6 +289,14 @@ with tempfile.TemporaryDirectory() as temp:
         r, none = db("verify", req=[q, dict(q, path=["missing"])])
         assert ordinals(r) == expected and r["text"]["candidates"] == len(expected)
         assert not none["total"] and not none["intersects"]["ranges"]
+        near = dict(q)
+        near.update(within(near.pop("intersects"), 0.1))
+        selected, all_rows = db("verify", req=[near, dict(within(region), limit=0)])
+        assert ordinals(selected) == expected
+        assert selected["within"]["bulk"] > 0
+        assert selected["within"]["headers"] == selected["within"]["direct"]
+        assert all_rows["total"] == (1536 if step == "split" else 1533)
+        assert all_rows["within"]["bulk"] >= all_rows["total"]
         s = r["intersects"]
         assert s["direct_bytes"] == 18 * s["direct_rows"]
         assert s["geometry_decodes"] == s["eligible"] + s["direct_rows"] == len(expected)
@@ -271,4 +311,26 @@ with tempfile.TemporaryDirectory() as temp:
         db("query", req=dict(q, text=short, limit=0), error="text_candidates")
         short = dict(text, max_candidates=1, max_expansions=2)
         db("query", req=dict(q, text=short), error="text_expansions")
+    directory = root / "rays"
+    settings.write_text(json.dumps(dict(distance=dict(radius_metres=6371000))))
+    run("init", directory, settings)
+    # The long bottom crosses three leaves. Include its first and
+    # last vertices, an exterior point on its line, and both sides.
+    chain = [[i, 0] for i in range(-21, 22)] + [[21, 10], [-21, 10], [-21, 0]]
+    boxes = [area(chain), point(0, 5), point(0, -1)]
+    with (root / "rings").open("wb") as stream:
+        for g in boxes:
+            f = dict(type="Feature", geometry=g, properties={})
+            stream.write(b'\x1e' + json.dumps(f).encode() + b'\n')
+    receipt, = db("add", root / "rings", "rings", 10)
+    assert not receipt["rejected"]
+    for x, y, expected in [(-21, 0, [1]), (21, 0, [1]), (0, 0, [1]),
+                           (-22, 0, []), (0, 5, [1, 2]), (0, -1, [3])]:
+        answer, = db("verify", req=within(point(x, y), 200, "ft"))
+        assert ordinals(answer) == expected
+    interior, = db("verify", req=within(point(0, 5)))
+    assert interior["within"]["ray_nodes"] > 1
+    for radius, expected in [(100, [1, 2]), (120, [1, 2, 3])]:
+        answer, = db("verify", req=within(boxes[0], radius, "km"))
+        assert ordinals(answer) == expected
     print("literal admission, membership, candidate limits and stored comparisons passed")

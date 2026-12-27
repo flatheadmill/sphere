@@ -4,6 +4,8 @@ namespace sphere
 priv struct Threshold {
     radians: f64
     chord: f64
+    sine: f64
+    filtered: bool
 }
 
 priv fn threshold(n: std.json.DocNode, distance: Option<DistanceModel>) -> Threshold
@@ -35,8 +37,8 @@ priv fn threshold(n: std.json.DocNode, distance: Option<DistanceModel>) -> Thres
 
 priv fn angular_threshold(angle: f64) -> Threshold {
     let radians = angle.min(PI)
-    let (s, _) = std.f64.sin_cos(radians * 0.5)
-    Threshold { radians, chord: 2.0 * s }
+    let (s, c) = std.f64.sin_cos(radians * 0.5)
+    Threshold { radians, chord: 2.0 * s, sine: 2.0 * s * c, filtered: false }
 }
 
 // Rounding may carry a chord just beyond the sum of the reaches.
@@ -85,13 +87,22 @@ priv fn near_arcs(points: Shape, r: Span, arcs: Shape, s: Span, distance: Thresh
         // Every point on the minor arc lies within one endpoint
         // chord of a, including the perpendicular foot.
         let ab = sub(a, b)
-        let reach = dot(ab, ab).sqrt() + distance.chord
+        let chord = dot(ab, ab).sqrt()
+        let reach = chord + distance.chord
+        // Below a right angle, compare the height above the great
+        // circle with the sine of the threshold. A small normal can
+        // magnify rounding error. In that case, or near the threshold,
+        // leave the decision to the original angle calculation.
+        let filter = distance.filtered && length >= chord && distance.radians < PI * 0.5
         for j in r.start..end {
             stats.vertex_arcs += 1
             let x = points.geometry.vertices[j].p
             if beyond(a, x, reach) { continue }
+            let gap = dot(normal, sub(x, a)).abs() - distance.sine
+            if filter && gap > PAD { continue }
             stats.wedge_tests += 1
             if side(normal, a, x) <= 0.0 || side(normal, x, b) <= 0.0 { continue }
+            if filter && gap < -PAD { return true }
             stats.interior_angles += 1
             if interior_angle(a, b, x, length, normal) <= distance.radians { return true }
         }
@@ -111,6 +122,9 @@ priv fn near_vertices(a: Shape, r: Span, b: Shape, s: Span, distance: Threshold,
             stats.vertex_pairs += 1
             let v = b.geometry.vertices[j].p
             if beyond(u, v, distance.chord) { continue }
+            let delta = sub(u, v)
+            let inner = distance.chord - PAD
+            if distance.filtered && inner > 0.0 && dot(delta, delta) < inner * inner { return true }
             stats.point_angles += 1
             if point_angle(u, v) <= distance.radians { return true }
         }

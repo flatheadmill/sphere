@@ -45,18 +45,11 @@ test "anchor ranges and borrowed runs agree with the full product" {
                 let d = angular_threshold(angle)
                 let q = band(doc.root(), d)?
                 let stats: BandStats = std.Default.default()
-                let hits = band_search(seg, q, mut stats)?
+                let hits = band_search(seg, q, [], bits(0), mut stats)?
                 assert stats.bulk + stats.rejected + stats.rim == row
-                let a = Span { start: 0, end: q.literal.ends.len() }
                 for i in 0..row {
                     decode_shape(mut stored, seg, i)?
-                    let part = Span { start: 0, end: stored.ends.len() }
-                    let j: JoinStats = std.Default.default()
-                    let expected = intersects(q.literal, stored, mut j.edge_pairs) ||
-                        (angle > 0.0 && (near_vertices(q.literal, a, stored, part, d, mut j) ||
-                            near_arcs(q.literal, a, stored, part, d, mut j) ||
-                            near_arcs(stored, part, q.literal, a, d, mut j)))
-                    assert has(hits, i) == expected
+                    assert has(hits, i) == direct_band(q, stored)
                 }
             }
         }

@@ -13,14 +13,29 @@ priv fn strip(box: ChartBox, n: u64, p: V) -> u64 {
     (fraction.max(0.0).min(1.0) * (n - 1).to_f64()).to_u64()
 }
 
+// A sawtooth boundary can cross every strip once per edge. Limit
+// the total number of references, using one strip in the worst case.
+priv fn strip_count(s: Shape) -> u64 {
+    let n = 1 + s.ends.len() / 4
+    let references: u64 = 0
+    for i in 0..s.ends.len() {
+        let a = strip(s.bounds, n, s.points[i])
+        let b = strip(s.bounds, n, s.points[s.ends[i]])
+        references += 1 + (if a < b { b - a } else { a - b })
+        if references > 8 * s.ends.len() { return 1 }
+    }
+    n
+}
+
 priv fn band(n: std.json.DocNode, distance: Threshold) -> Band fails { Rejection } {
     let s = shape()
     read_geometry(mut s.geometry, n)?
     topology(s.geometry)?
+    if s.geometry.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
     prepare(mut s)
     let strips: Vec<Vec<u64>> = []
     if s.geometry.kind == AREA {
-        let count = 1 + s.ends.len() / 4
+        let count = strip_count(s)
         for _ in 0..count { strips.push([]) }
         for i in 0..s.ends.len() {
             let a = strip(s.bounds, count, s.points[i])
@@ -30,12 +45,16 @@ priv fn band(n: std.json.DocNode, distance: Threshold) -> Band fails { Rejection
             for j in lo..(hi + 1) { strips[j].push(i) }
         }
     }
+    // The literal has one leaf per edge. Its run and vertex indexes
+    // agree, including at the closing edge of a ring.
     s.runs.clear()
     for i in 0..s.ends.len() {
         s.runs.push(Run { start: i, end: i + 1, last: s.ends[i] })
     }
     let nodes = local_nodes(s)
-    Band { literal: move s, nodes: move nodes, distance, strips: move strips }
+    let limit = distance
+    limit.filtered = true
+    Band { literal: move s, nodes: move nodes, distance: limit, strips: move strips }
 }
 
 // An edge outside the horizontal strip cannot cross the ray.
@@ -67,6 +86,8 @@ priv fn in_literal(q: Band, x: V) -> bool {
 
 @derive(Default, std.Json)
 priv struct BandStats {
+    prepare_ns: u64
+    direct: u64
     cells: u64
     cuts: u64
     bulk: u64
@@ -97,6 +118,24 @@ priv struct Envelope {
     outer: f64
 }
 
+priv fn arc_bound(q: Band, n: Node, e: Envelope) -> Decision {
+    let a = q.literal.geometry.vertices[n.first].p
+    let z = q.literal.geometry.vertices[q.literal.ends[n.first]].p
+    let u = sub(z, a)
+    let len2 = dot(u, u)
+    if len2 == 0.0 { return .Open }
+    let t = (dot(sub(e.center, a), u) / len2).min(1.0).max(0.0)
+    let x = add(a, scale(u, t))
+    // The chord stays within a quarter of its squared length
+    // of the arc. Its radial projection lies on the arc.
+    if beyond(e.center, x, e.outer + 0.25 * len2) { return .Clear }
+    if e.inner > 0.0 {
+        let d = sub(e.center, unit(x))
+        if dot(d, d) < e.inner * e.inner { return .Near }
+    }
+    return .Open
+}
+
 // A single point of the literal suffices for admission. To exclude
 // a range, account for every arc near any part of a stored feature.
 priv fn boundary(q: Band, n: Node, e: Envelope, mut stats: BandStats) -> Decision {
@@ -109,21 +148,7 @@ priv fn boundary(q: Band, n: Node, e: Envelope, mut stats: BandStats) -> Decisio
     }
     if n.count == 0 { return .Open }
     if n.count == 1 {
-        let a = q.literal.geometry.vertices[n.first].p
-        let z = q.literal.geometry.vertices[q.literal.ends[n.first]].p
-        let u = sub(z, a)
-        let len2 = dot(u, u)
-        if len2 == 0.0 { return .Open }
-        let t = (dot(sub(e.center, a), u) / len2).min(1.0).max(0.0)
-        let x = add(a, scale(u, t))
-        // The chord stays within a quarter of its squared length
-        // of the arc. Its radial projection lies on the arc.
-        if beyond(e.center, x, e.outer + 0.25 * len2) { return .Clear }
-        if e.inner > 0.0 {
-            let d = sub(e.center, unit(x))
-            if dot(d, d) < e.inner * e.inner { return .Near }
-        }
-        return .Open
+        return arc_bound(q, n, e)
     }
     let (l, r) = children(n)
     match boundary(q, l, e, mut stats) {
@@ -139,40 +164,79 @@ priv fn boundary(q: Band, n: Node, e: Envelope, mut stats: BandStats) -> Decisio
     }
 }
 
-priv fn decide(q: Band, p: V, radius: f64, extent: f64, mut stats: BandStats) -> Decision {
+priv struct Active {
+    nodes: [Node; 12]
+    count: u64
+}
+
+// Keep only the subtrees that can reach a posting in this cell.
+// If both children will not fit, keep their parent instead.
+priv fn retain_nodes(q: Band, n: Node, p: V, extent: f64, mut active: Active) -> bool {
+    let b = node_ball(q.literal, q.nodes.view_of(), n)
+    if beyond(p, b.center, q.distance.chord + extent + b.radius) { return true }
+    if n.count > 1 && b.radius > extent {
+        let (l, r) = children(n)
+        let before = active.count
+        if retain_nodes(q, l, p, extent, mut active) &&
+            retain_nodes(q, r, p, extent, mut active) { return true }
+        active.count = before
+    }
+    if active.count == 12 { return false }
+    active.nodes[active.count] = n
+    active.count += 1
+    true
+}
+
+priv fn decide(q: Band, active: Active, p: V, radius: f64, extent: f64, mut stats: BandStats) -> Decision {
     let e = Envelope {
         center: p
         inner: q.distance.chord - radius - PAD
         outer: q.distance.chord + extent
     }
-    let result = boundary(q, root_node(q.literal.runs.len()), e, mut stats)
-    if q.literal.geometry.kind != AREA { return result }
-    match result {
-        .Near => return .Near
-        .Open => { if e.inner <= 0.0 { return .Open } }
-        .Clear => {}
+    let result: Decision = .Clear
+    for i in 0..active.count {
+        match boundary(q, active.nodes[i], e, mut stats) {
+            .Near => return .Near
+            .Open => {
+                result = .Open
+                if e.inner <= 0.0 { return .Open }
+            }
+            .Clear => {}
+        }
     }
+    if q.literal.geometry.kind != AREA { return result }
+    // Either no boundary reaches the cell or its radius is smaller
+    // than the requested distance. In both cases an inside centre
+    // proves that every anchor is close enough.
     stats.inside += 1
     if in_literal(q, p) { return .Near }
     result
 }
 
 priv struct BandWork {
+    mask: [u8]
+    keep: [u64]
     stored: Rim
     stats: BandStats
     hits: Bits
+    admitted: Vec<CellRange>
 }
 
-priv fn rim_rows(seg: Segment, q: Band, start: u64, end: u64, mut work: BandWork)
+priv fn rim_rows(seg: Segment, q: Band, active: Active, start: u64, end: u64, mut work: BandWork)
     fails { Rejection } {
     for i in start..end {
         let row = std.bytes.load_u32_le(seg.cells, 12 * i + 8).to_u64()
-        if rim_hit(seg, row, q, mut work.stored, mut work.stats)? {
+        if row >= seg.rows { fail reject("posting_row") }
+        if masked(work.mask, row) { continue }
+        if work.keep.len != 0 && (work.keep[row / 64] & (1u64 << (row % 64))) == 0 { continue }
+        if rim_hit(seg, row, q, active, mut work.stored, mut work.stats)? {
             mark(mut work.hits, row)?
         }
     }
 }
 
+// The four sides are great circle arcs. The cap about the centre
+// through the farthest corner is convex and contains the whole cell.
 priv fn corner_bound(c: Cell, p: V) -> f64 {
     let d = 0.5 * c.width
     let far: f64 = 0.0
@@ -185,18 +249,19 @@ priv fn corner_bound(c: Cell, p: V) -> f64 {
     far.sqrt() + PAD
 }
 
-priv fn band_visit(seg: Segment, q: Band, c: Cell, start: u64, end: u64, mut work: BandWork)
+priv fn band_visit(seg: Segment, q: Band, parent: Active, c: Cell, start: u64, end: u64, mut work: BandWork)
     fails { Rejection } {
     if start == end { return }
     work.stats.cells += 1
     let p = direction(c.id >> 61, c.s, c.t)
     let radius = corner_bound(c, p)
-    match decide(q, p, radius, radius + 2.0 * c.width, mut work.stats) {
+    match decide(q, parent, p, radius, radius + 2.0 * c.width, mut work.stats) {
         .Near => {
             work.stats.bulk += end - start
-            for i in start..end {
-                mark(mut work.hits, std.bytes.load_u32_le(seg.cells, i * 12 + 8).to_u64())?
-            }
+            let n = work.admitted.len()
+            if n > 0 && work.admitted[n - 1].end == start {
+                work.admitted[n - 1].end = end
+            } else { work.admitted.push(CellRange { start, end }) }
             return
         }
         .Clear => {
@@ -205,26 +270,87 @@ priv fn band_visit(seg: Segment, q: Band, c: Cell, start: u64, end: u64, mut wor
         }
         .Open => {}
     }
+    let active = Active { nodes: [root_node(0); 12], count: 0 }
+    for i in 0..parent.count {
+        if !retain_nodes(q, parent.nodes[i], p, radius + 2.0 * c.width, mut active) {
+            active.count = 1
+            active.nodes[0] = root_node(q.literal.runs.len())
+            break
+        }
+    }
     if c.step == 1 || end - start <= 8 {
-        rim_rows(seg, q, start, end, mut work)?
+        rim_rows(seg, q, active, start, end, mut work)?
         return
     }
     work.stats.cuts += 1
     let left = lower(seg.cells, start, end, c.id)
     let right = lower(seg.cells, left, end, c.id + 1)
     work.stats.residents += right - left
-    rim_rows(seg, q, left, right, mut work)?
+    rim_rows(seg, q, active, left, right, mut work)?
     let first = lower(seg.cells, start, left, c.id - (c.step >> 1))
     let last = lower(seg.cells, right, end, c.id + (c.step >> 1))
-    band_visit(seg, q, child(c, 0), start, first, mut work)?
-    band_visit(seg, q, child(c, 1), first, left, mut work)?
-    band_visit(seg, q, child(c, 2), right, last, mut work)?
-    band_visit(seg, q, child(c, 3), last, end, mut work)?
+    band_visit(seg, q, active, child(c, 0), start, first, mut work)?
+    band_visit(seg, q, active, child(c, 1), first, left, mut work)?
+    band_visit(seg, q, active, child(c, 2), right, last, mut work)?
+    band_visit(seg, q, active, child(c, 3), last, end, mut work)?
 }
 
-priv fn band_search(seg: Segment, q: Band, mut stats: BandStats) -> Bits fails { Rejection } {
-    if seg.scheme != ANCHOR { fail reject("no_anchor_index") }
-    let work = BandWork { stored: rim(), stats: std.Default.default(), hits: bits(seg.rows) }
+priv fn post_range(cells: [u8], start: u64, end: u64, mut rows: Bits) fails { Rejection } {
+    for i in start..end {
+        mark(mut rows, std.bytes.load_u32_le(cells, i * 12 + 8).to_u64())?
+    }
+}
+
+// The accepted ranges are disjoint and in posting order. Each row
+// has just one posting. For a broad answer, set the gaps instead and
+// complement them before including the individual matches on the rim.
+priv fn admit_ranges(cells: [u8], spans: [CellRange], bulk: u64, mut hits: Bits)
+    fails { Rejection } {
+    if bulk <= hits.size / 2 {
+        for r in spans { post_range(cells, r.start, r.end, mut hits)? }
+        return
+    }
+    let gaps = bits(hits.size)
+    let start: u64 = 0
+    for r in spans {
+        post_range(cells, start, r.start, mut gaps)?
+        start = r.end
+    }
+    post_range(cells, start, hits.size, mut gaps)?
+    for i in 0..hits.words.len() {
+        hits.words[i] = hits.words[i] | (gaps.words[i] ^ std.u64.MAX)
+    }
+    if hits.size % 64 != 0 {
+        let last = hits.words.len() - 1
+        hits.words[last] = hits.words[last] & ((1u64 << (hits.size % 64)) - 1)
+    }
+}
+
+priv fn band_search(seg: Segment, q: Band, mask: [u8], keep: Bits, mut stats: BandStats)
+    -> Bits fails { Rejection } {
+    check_anchors(seg)?
+    let all = Active { nodes: [root_node(q.literal.runs.len()); 12], count: 1 }
+    let hits = bits(seg.rows)
+    // A sparse property result already gives us the addresses to test.
+    if keep.size != 0 && count_rows(keep) <= 1 + seg.rows / 2048 {
+        let stored = rim()
+        for i in 0..keep.words.len() {
+            let pending = keep.words[i]
+            while pending != 0 {
+                let row = i * 64 + pending.trailing_zeros()
+                pending = pending & (pending - 1)
+                if masked(mask, row) { continue }
+                stats.direct += 1
+                if rim_hit(seg, row, q, all, mut stored, mut stats)? { mark(mut hits, row)? }
+            }
+        }
+        return move hits
+    }
+    let prior = stats.bulk
+    let work = BandWork {
+        mask, keep: keep.words.view_of(), stored: rim(), hits: move hits, admitted: [],
+        stats: std.mem.replace(mut stats, std.Default.default())
+    }
     let start: u64 = 0
     for f in 0..6 {
         let end = lower(seg.cells, start, seg.cells.len / 12, (f + 1) << 61)
@@ -236,9 +362,30 @@ priv fn band_search(seg: Segment, q: Band, mut stats: BandStats) -> Bits fails {
             t: 0.5
             width: 1.0
         }
-        band_visit(seg, q, root, start, end, mut work)?
+        band_visit(seg, q, all, root, start, end, mut work)?
         start = end
+    }
+    admit_ranges(seg.cells, work.admitted.view_of(), work.stats.bulk - prior, mut work.hits)?
+    if keep.size != 0 { intersect_rows(mut work.hits, keep) }
+    if mask.len != 0 {
+        for i in 0..work.hits.words.len() {
+            work.hits.words[i] = work.hits.words[i] & (std.u64.MAX ^ word(mask, 8 * i))
+        }
     }
     stats = move work.stats
     move work.hits
+}
+
+// Verification reads every edge independently of the two trees.
+priv fn direct_band(q: Band, stored: Shape) -> bool {
+    let stats: JoinStats = std.Default.default()
+    if intersects(q.literal, stored, mut stats.edge_pairs) { return true }
+    if q.distance.radians == 0.0 { return false }
+    let a = Span { start: 0, end: q.literal.ends.len() }
+    let b = Span { start: 0, end: stored.ends.len() }
+    let d = angular_threshold(q.distance.radians)
+    near_vertices(q.literal, a, stored, b, d, mut stats) ||
+        (q.distance.radians < PI * 0.5 &&
+            (near_arcs(q.literal, a, stored, b, d, mut stats) ||
+                near_arcs(stored, b, q.literal, a, d, mut stats)))
 }
