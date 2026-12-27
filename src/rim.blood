@@ -228,10 +228,15 @@ priv fn rim_hit(seg: Segment, row: u64, q: Band, active: Active, mut s: Rim, mut
         let len = dot(u.center, u.center).sqrt()
         let center = scale(u.center, 1.0 / len)
         let radius = u.radius + (len - 1.0).abs() + PAD
-        match decide(q, active, center, radius, radius, mut stats) {
-            .Near => { stats.root_hits += 1; return true }
-            .Clear => { stats.exact.root_rejects += 1; return false }
-            .Open => {}
+        // A covering ball may be loose. Only use its centre if
+        // the arc to the first vertex stays within the allowance
+        // we used when discarding parts of the query.
+        if radius <= active.allowance {
+            match decide(q, active, center, radius, radius, mut stats) {
+                .Near => { stats.root_hits += 1; return true }
+                .Clear => { stats.exact.root_rejects += 1; return false }
+                .Open => {}
+            }
         }
     }
     stats.headers += 1

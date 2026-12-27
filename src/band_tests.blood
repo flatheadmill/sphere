@@ -60,7 +60,7 @@ test "an inside cell centre allows the last part of a radius outside" {
     let doc = std.json.Doc.parse(r#"{"type":"MultiPolygon","coordinates":[[[[-0.5,-0.6],[0.5,-0.6],[0.5,0.6],[-0.5,0.6],[-0.5,-0.6]]]]}"#)?
     let q = band(doc.root(), angular_threshold(0.51 * RAD))?
     let p = position(0.0, 0.0)?.p
-    let all = Active { nodes: [root_node(4); 12], count: 1 }
+    let all = whole_query(q)
     let stats: BandStats = std.Default.default()
     let r = angular_threshold(RAD).chord
     assert decide(q, all, p, r, 3.0 * r, mut stats) is .Near
@@ -72,10 +72,44 @@ test "subtracting two chords can admit an anchor outside the distance" {
     let doc = std.json.Doc.parse(r#"{"type":"MultiPolygon","coordinates":[[[[-1,-1],[30,-1],[30,1],[-1,1],[-1,-1]]]]}"#)?
     let q = band(doc.root(), angular_threshold(28.5 * RAD))?
     let p = position(0.0, 0.0)?.p
-    let all = Active { nodes: [root_node(4); 12], count: 1 }
+    let all = whole_query(q)
     let stats: BandStats = std.Default.default()
     let r = angular_threshold(59.0 * RAD).chord
     assert r - q.distance.chord < angular_threshold(30.0 * RAD).chord
     assert decide(q, all, p, r, 3.0 * r, mut stats) is .Open
     assert !direct_band(q, sample([position(59.0, 0.0)?.p]))
+}
+
+// The line runs east from zero. A small polygon just west of zero
+// keeps the cell open. Another polygon ten degrees east contains the
+// centre of a valid but loose ball, not the line it encloses.
+test "a stored ball can be centred outside the retained query" {
+    let doc = std.json.Doc.parse(r#"{"type":"LineString","coordinates":[[0,0],[0.01,0]]}"#)?
+    let literal = std.json.Doc.parse(r#"{"type":"MultiPolygon","coordinates":[[[[-0.006,-0.001],[-0.004,-0.001],[-0.004,0.001],[-0.006,0.001],[-0.006,-0.001]]],[[[9.9,-0.1],[10.1,-0.1],[10.1,0.1],[9.9,0.1],[9.9,-0.1]]]]}"#)?
+    let q = band(literal.root(), angular_threshold(0.0))?
+    let b = builder()
+    let cells: Vec<Posting> = []
+    let runs: Vec<Run> = []
+    let g = empty_geometry()
+    read_geometry(mut g, doc.root())?
+    let p = position(10.0, 0.0)?.p
+    let r = angular_threshold(10.001 * RAD).chord
+    for i in 0..9 {
+        post_geometry(mut cells, g, i.to_u32(), ANCHOR)
+        append(mut b, i + 1, doc.root(), g, PLAIN, mut runs)
+        let start = b.balls.data.len() - BALL_BYTES
+        b.balls.data.put_u64_le(start, p.x.to_bits())
+        b.balls.data.put_u64_le(start + 8, p.y.to_bits())
+        b.balls.data.put_u64_le(start + 16, p.z.to_bits())
+        b.balls.data.put_u64_le(start + 24, r.to_bits())
+    }
+    write_cells(mut b.cells, mut cells)
+    let data = assemble(b, 9, ANCHOR, [], 1)
+    let seg = open_segment(data.view_of(), true)?
+    let nodes = tree_nodes(item(seg.balls, 0)?, 1)?
+    check_node(nodes, root_node(1), g, runs.view_of())?
+    let stats: BandStats = std.Default.default()
+    let hits = band_search(seg, q, [], bits(0), mut stats)?
+    assert stats.rim == 9
+    assert count_rows(hits) == 0
 }

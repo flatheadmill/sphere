@@ -230,6 +230,11 @@ priv fn boundary(q: Band, n: Node, e: Envelope, mut stats: BandStats) -> Decisio
 priv struct Active {
     nodes: [Node; 12]
     count: u64
+    allowance: f64
+}
+
+priv fn whole_query(q: Band) -> Active {
+    Active { nodes: [root_node(q.literal.ends.len()); 12], count: 1, allowance: 2.0 }
 }
 
 // Keep only the subtrees that can reach a posting in this cell.
@@ -354,7 +359,7 @@ priv fn band_visit(seg: Segment, q: Band, parent: Active, c: Cell, start: u64, e
         }
         .Open => {}
     }
-    let active = Active { nodes: [root_node(0); 12], count: 0 }
+    let active = Active { nodes: [root_node(0); 12], count: 0, allowance: 2.0 * c.width }
     for i in 0..parent.count {
         if !retain_nodes(q, parent.nodes[i], p, radius + 2.0 * c.width, mut active) {
             active.count = 1
@@ -413,7 +418,7 @@ priv fn admit_ranges(cells: [u8], spans: [CellRange], bulk: u64, mut hits: Bits)
 priv fn band_search(seg: Segment, q: Band, mask: [u8], keep: Bits, mut stats: BandStats)
     -> Bits fails { Rejection } {
     check_anchors(seg)?
-    let all = Active { nodes: [root_node(q.literal.ends.len()); 12], count: 1 }
+    let all = whole_query(q)
     let hits = bits(seg.rows)
     // A sparse property result already gives us the addresses to test.
     if keep.size != 0 && count_rows(keep) <= 1 + seg.rows / 2048 {
