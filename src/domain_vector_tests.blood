@@ -1,0 +1,144 @@
+namespace sphere
+
+test "domain vector rounds the raw decimal once and preserves small signed coordinates" {
+    // 1 + 2^-24 is exactly halfway. The second spelling is just above it,
+    // yet the two spellings round to the same binary64 value.
+    let doc = std.json.Doc.parse("[1.000000059604644775390625,1.0000000596046447753906250001,-0,-1e-90,1e-45,3.4028235677973366e38]")?
+    let v = vector_value(doc.root(), 6)?
+    assert v[0].to_bits() == 0x3f800000
+    assert v[1].to_bits() == 0x3f800001
+    assert v[2].to_bits() == 0x80000000
+    assert v[3].to_bits() == 0x80000000
+    assert v[4].to_bits() == 1
+    assert v[5].to_bits() == 0x7f7fffff
+}
+
+test "domain vector rejects null, wrong shape, nonnumbers and converted overflow" {
+    for raw in ["null", "0", "[]", "[1]", "[1,2,3]", "[[1,2],[3,4]]", "[0,null]",
+        "[true,0]", "[0,\"1\"]", "[1e39,0]", "[0,-1e999]",
+        "[340282356779733661637539395458142568448,1]"] {
+        let doc = std.json.Doc.parse(raw)?
+        assert try {
+            let _ = vector_value(doc.root(), 2)?
+            false
+        } catch { Rejection { .. } => true }
+    }
+    let doc = std.json.Doc.parse("[]")?
+    assert try {
+        let _ = vector_value(doc.root(), 0)?
+        false
+    } catch { Rejection { .. } => true }
+}
+
+test "domain vector widens before subtraction and accumulation" {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(0x7f7fffff)
+    let span = 2.0 * std.f32.MAX.to_f64()
+    let d = vector_distance(data, [-std.f32.MAX])
+    assert d.is_finite() && d == span * span
+    // Binary32 loses the unit before squaring and the small final addend.
+    data.put_u32_le(0, 0x4b800000)
+    data.push_u32_le(0x3f800000)
+    assert vector_distance(data, [-1.0f32, 0.0]) == 281475010265090.0
+}
+
+test "domain vector preserves row slots and bits through a changed root schedule" {
+    let p = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    vector_append(mut p, mut b, 2, .None)?
+    vector_append(mut p, mut b, 2, .Some([1.0, -2.0]))?
+    vector_append(mut p, mut b, 2, .Some([0.0, 0.0]))?
+    vector_append(mut p, mut b, 2, .Some([std.f32.from_bits(1), -0.0]))?
+    assert std.bytes.cmp(p, [0u8, 1, 1, 1]) == .Equal
+    assert b.len() == 32 && word(b, 0) == 0 && word(b, 16) == 0
+    let c = vector_column(4, 2, p, b)?
+    assert vector_row(c, 0)?.is_none()
+    assert vector_row(c, 2)?.is_some()
+    let .Some(row) = vector_row(c, 1)? else { fail reject("test_missing") }
+    assert std.bytes.cmp(row, [0u8, 0, 128, 63, 0, 0, 0, 192]) == .Equal
+    let next_p = std.bytes.Bytes.new()
+    let next_b = std.bytes.Bytes.new()
+    // Drop row 2 and move the last value across the absent slot.
+    for i in [3u64, 0, 1] { vector_copy(mut next_p, mut next_b, 2, c, i)? }
+    let n = vector_column(3, 2, next_p, next_b)?
+    assert std.bytes.cmp(n.presence, [1u8, 0, 1]) == .Equal
+    assert word(n.payload, 0) == 0x8000000000000001
+    assert word(n.payload, 8) == 0
+    assert word(n.payload, 16) == 0xc00000003f800000
+    assert try {
+        let _ = vector_row(n, 3)?
+        false
+    } catch { Rejection { .. } => true }
+}
+
+priv fn bad_vector_column(rows: u64, dimension: u64, presence: [u8], payload: [u8]) -> bool {
+    try {
+        let _ = vector_column(rows, dimension, presence, payload)?
+        false
+    } catch { Rejection { .. } => true }
+}
+
+test "domain vector validates the whole borrowed extent before access" {
+    assert vector_row_cost(2)? == 9
+    assert vector_row_cost(65536)? == 262145
+    assert try {
+        let _ = vector_row_cost(65537)?
+        false
+    } catch { Rejection { .. } => true }
+    let empty = std.bytes.Bytes.new()
+    let c = vector_column(0, 2, empty, empty)?
+    assert c.rows == 0 && c.payload.len == 0
+    let b = std.bytes.Bytes.zeroed(8)
+    assert bad_vector_column(0, 0, empty, empty)
+    assert bad_vector_column(0, std.u64.MAX, empty, empty)
+    assert bad_vector_column(std.u64.MAX, 2, empty, empty)
+    assert bad_vector_column(1, 2, empty, b)
+    assert bad_vector_column(1, 2, [1u8, 0], b)
+    assert bad_vector_column(1, 2, [1u8], b.view_of()[0..7])
+    assert bad_vector_column(1, 1, [1u8], b)
+    assert bad_vector_column(1, 2, [2u8], b)
+    b.put_u32_le(4, 0x80000000)
+    assert bad_vector_column(1, 2, [0u8], b)
+    for bits in [0x7f800000u32, 0xff800000, 0x7fc00001] {
+        b.put_u32_le(4, bits)
+        assert bad_vector_column(1, 2, [1u8], b)
+    }
+}
+
+test "domain vector failed append or copy leaves both buffers untouched" {
+    let p = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    vector_append(mut p, mut b, 2, .Some([1.0, 2.0]))?
+    for dim in [0u64, 1, std.u64.MAX] {
+        assert try {
+            vector_append(mut p, mut b, dim, .None)?
+            false
+        } catch { Rejection { .. } => true }
+    }
+    assert try {
+        vector_append(mut p, mut b, 2, .Some([3.0]))?
+        false
+    } catch { Rejection { .. } => true }
+    assert try {
+        vector_append(mut p, mut b, 2, .Some([3.0, std.f32.NAN]))?
+        false
+    } catch { Rejection { .. } => true }
+    let source = std.bytes.Bytes.zeroed(8)
+    let flag = [1u8]
+    let c = vector_column(1, 2, flag, source)?
+    assert try {
+        vector_copy(mut p, mut b, 2, c, 1)?
+        false
+    } catch { Rejection { .. } => true }
+    let wrong = vector_column(0, 1, flag[0..0], source.view_of()[0..0])?
+    assert try {
+        vector_copy(mut p, mut b, 2, wrong, 0)?
+        false
+    } catch { Rejection { reason } => reason == "vector_dimension" }
+    assert p.len() == 1 && p.byte(0) == 1
+    assert b.len() == 8 && word(b, 0) == 0x400000003f800000
+    assert try {
+        let _ = vector_next_size(0xffffffff, 0xffffffffu64 * 8, 2)?
+        false
+    } catch { Rejection { .. } => true }
+}

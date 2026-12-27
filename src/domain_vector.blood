@@ -1,0 +1,126 @@
+namespace sphere
+
+// This is an implementation limit on one dense slot, not part of the
+// metric. The batch owner must charge 1 + stride even for an omitted value.
+priv const VECTOR_MAX_DIMENSION: u64 = 65536
+
+priv fn vector_stride(dimension: u64) -> u64 fails { Rejection } {
+    if dimension == 0 || dimension > VECTOR_MAX_DIMENSION { fail reject("vector_dimension") }
+    dimension * 4
+}
+
+// Encoded bytes only. The host also budgets staging and assembly copies.
+priv fn vector_row_cost(dimension: u64) -> u64 fails { Rejection } {
+    1 + vector_stride(dimension)?
+}
+
+// Ingest, audit and query use the same conversion: round the JSON number
+// once to binary32, nearest with ties to even. Keep subnormals, signed
+// zero and underflow to signed zero. DocNode.as_f64() can lose which side
+// of a binary32 midpoint the original decimal occupied.
+priv fn vector_value(node: std.json.DocNode, dimension: u64) -> Vec<f32> fails { Rejection } {
+    let _ = vector_stride(dimension)?
+    if !node.is_array() || node.len() != dimension {
+        fail reject("vector_dimension")
+    }
+    let result: Vec<f32> = Vec.with_capacity(node.len())
+    let it = node.elems()
+    while it.next(node) is .Some(part) {
+        if !part.is_number() { fail reject("vector_number") }
+        let x = std.num.parse_f32_bytes(part.raw_bytes()) catch {
+            std.Malformed { .. } => fail reject("vector_number")
+        }
+        if !x.is_finite() { fail reject("vector_nonfinite") }
+        result.push(x)
+    }
+    move result
+}
+
+// Headerless sections borrowed from the same retained segment. The manifest
+// owner binds these to a field and root domain. There is one slot for every
+// root, even without a vector; presence alone distinguishes [0,...] from
+// omission. Validate all slots at open, not just the live rows of one query.
+@derive(Copy)
+priv struct VectorColumn {
+    rows: u64
+    dimension: u64
+    presence: [u8]
+    payload: [u8]
+}
+
+priv fn vector_column(rows: u64, dimension: u64, presence: [u8], payload: [u8])
+    -> VectorColumn from { presence, payload } fails { Rejection } {
+    let stride = vector_stride(dimension)?
+    // Sphere's segment row bound and the stride bound keep the product below 2^50.
+    if rows > 0xffffffff || presence.len != rows || payload.len != rows * stride {
+        fail reject("vector_size")
+    }
+    for row in 0..rows {
+        let flag = presence[row]
+        if flag > 1 { fail reject("vector_presence") }
+        let start = row * stride
+        for i in 0..dimension {
+            let bits = std.bytes.load_u32_le(payload, start + i * 4)
+            if flag == 0 && bits != 0 { fail reject("vector_absent") }
+            if !std.f32.from_bits(bits).is_finite() { fail reject("vector_nonfinite") }
+        }
+    }
+    VectorColumn { rows, dimension, presence, payload }
+}
+
+priv fn vector_row(column: VectorColumn, row: u64)
+    -> Option<[u8]> from { column } fails { Rejection } {
+    if row >= column.rows { fail reject("row_range") }
+    if column.presence[row] == 0 { return .None }
+    let stride = column.dimension * 4
+    let start = row * stride
+    .Some(column.payload[start..start + stride])
+}
+
+priv fn vector_next_size(rows: u64, bytes: u64, dimension: u64) -> u64 fails { Rejection } {
+    let stride = vector_stride(dimension)?
+    if rows >= 0xffffffff || bytes != rows * stride { fail reject("vector_size") }
+    bytes + stride
+}
+
+// Validate before changing either builder buffer. The caller passes .None
+// only for omission; an explicitly present JSON null fails vector_value.
+priv fn vector_append(mut presence: std.bytes.Bytes, mut payload: std.bytes.Bytes,
+    dimension: u64, value: Option<Vec<f32>>) fails { Rejection } {
+    let end = vector_next_size(presence.len(), payload.len(), dimension)?
+    if value is .Some(v) {
+        if v.len() != dimension { fail reject("vector_dimension") }
+        for x in v {
+            if !x.is_finite() { fail reject("vector_nonfinite") }
+        }
+        presence.push_byte(1)
+        for x in v { payload.push_u32_le(x.to_bits()) }
+    } else {
+        presence.push_byte(0)
+        payload.resize(end, 0)
+    }
+}
+
+// Append in the caller's root schedule, without decoding or renumbering.
+priv fn vector_copy(mut presence: std.bytes.Bytes, mut payload: std.bytes.Bytes,
+    dimension: u64, source: VectorColumn, row: u64) fails { Rejection } {
+    let _ = vector_next_size(presence.len(), payload.len(), dimension)?
+    if dimension != source.dimension { fail reject("vector_dimension") }
+    if row >= source.rows { fail reject("row_range") }
+    let stride = dimension * 4
+    let start = row * stride
+    presence.push_byte(source.presence[row])
+    payload.push_bytes(source.payload[start..start + stride])
+}
+
+// The caller has checked both extents and finiteness. Even the difference
+// between the two finite binary32 extremes must be formed in binary64.
+priv fn vector_distance(data: [u8], query: [f32]) -> f64 {
+    let sum = 0.0
+    for i in 0..query.len {
+        let value = std.f32.from_bits(std.bytes.load_u32_le(data, i * 4))
+        let delta = value.to_f64() - query[i].to_f64()
+        sum += delta * delta
+    }
+    sum
+}
