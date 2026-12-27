@@ -203,9 +203,62 @@ def composition():
     print("composition recovery checks passed")
 
 
+def column_boundary():
+    # No input/row boundary here. The first parent and its missing vector
+    # fit exactly. Parent 2 cannot fit even alone. Parent 3 needs a fresh
+    # batch and must NOT be included in the completed prefix.
+    fixed = 2048 + 1024 * 3
+    parent = 64 + 24 + 6 * (1 + 4 * 2) + 64 + 6 * (9 + 1 + 10) + 64 + 64 + 6 * 9
+    config = dict(columns=dict(budget=fixed + parent, roots=[
+        dict(path=["n"], kind="number"),
+        dict(path=["v"], kind="vector", dimension=2)]),
+        numeric=dict(paths=[["n"]]),
+        groups=[dict(path=["g"], children=[dict(name="s", kind="string")])])
+    (work / "column-config").write_text(json.dumps(config))
+    def record(props):
+        return b"\x1e" + json.dumps(dict(type="Feature", properties=props,
+            geometry=dict(type="Point", coordinates=[1, 2]))).encode() + b"\n"
+    first = record(dict(n=0, g=[{}]))
+    large = record(dict(n=1, g=[{"s": "x"}]))
+    last = record(dict(n=2, g=[dict(s="")], v=[0, 0]))
+    (work / "column-input").write_bytes(first + large + last)
+    results = []
+    for name in ("continuous", "resumed"):
+        finish(launch(("init", name, "column-config")))
+        args = ("db", name, "add", "column-input", "token")
+        if name == "resumed":
+            with paused("batch_saved", *args) as p:
+                kill(p)
+            state = json.loads((work / name / "ADD").read_bytes()[16:])
+            assert state["offset"] == len(first + large)
+            assert state["receipt"]["records"] == 2 and state["receipt"]["rejected"] == 1
+            assert [(e["end"], e["rows"]) for e in state["entries"]] == [(2, 1)]
+            assert finish(launch(("db", name, "inspect")))["live"] == 0
+        p = launch(args)
+        assert p.wait(timeout=10) == 0
+        receipt, original = json.loads(p.stdout.read()), p.stderr.read()
+        assert receipt["records"] == 3 and receipt["rejected"] == 1
+        again = launch(args)
+        assert again.wait(timeout=10) == 0
+        assert json.loads(again.stdout.read()) == receipt
+        errors = again.stderr.read()
+        assert original == errors
+        assert json.loads(errors) == dict(ordinal=2, reason="column_budget")
+        inv = finish(launch(("db", name, "inspect")))
+        assert [(e["base"], e["end"], e["rows"]) for e in inv["entries"]] == [(0, 2, 1), (2, 3, 1)]
+        assert finish(launch(("db", name, "audit")))["live"] == 2
+        found = finish(launch(("db", name, "verify"),
+                             dict(range=dict(path=["n"], gte=0), features=True)))
+        assert [m["ordinal"] for m in found["matches"]] == [1, 3]
+        results.append((receipt, errors, inv["entries"], found["matches"]))
+    assert results[0] == results[1]
+    print("domain budget boundary, rejected parent and checkpoint replay passed")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "workspace"
     build()
+    column_boundary()
     (work / "input").write_bytes(
         b'\x1e{"type":"Feature","properties":null,'
         b'"geometry":{"type":"Point","coordinates":[1,2]}}\n' * 4

@@ -53,7 +53,7 @@ priv fn compose_request(bytes: [u8]) -> (DirectoryConfig, Vec<Source>) fails { R
     let .Some(list) = n.get("inputs") else { fail reject("compose_inputs") }
     if n.len() != 2 || !list.is_array() || list.len() < 2 { fail reject("compose_inputs") }
     let config = if d.is_null() {
-        DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None }
+        DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None, columns: .None }
     } else { read_declaration(d.raw_bytes())? }
     if config.text is .Some(_) { require_analyzer()? }
     let inputs: Vec<Source> = std.json.decode_bytes(list.raw_bytes()) catch {
@@ -64,7 +64,7 @@ priv fn compose_request(bytes: [u8]) -> (DirectoryConfig, Vec<Source>) fails { R
 
 priv fn check_source(inv: Inventory, config: str, mut tokens: Map<str, bool>) fails { Rejection } {
     if inv.receipts.len() == 0 { fail reject("compose_empty") }
-    if declaration(inv.text, inv.distance, inv.numeric, inv.groups) != config {
+    if declaration(inv.text, inv.distance, inv.numeric, inv.groups, inv.columns) != config {
         fail reject("compose_declaration")
     }
     let count = inv.records
@@ -328,6 +328,7 @@ priv fn publish_composition(dir: str, bytes: [u8])
     let maps: Vec<std.ReadMap> = []
     defer close_maps(move maps)
     inventory_maps(path, inv, mut maps)?
+    check_mapped_entries(inv, maps.view_of())?
     if !visible {
         // CURRENT and the two locks are the only other files in a new
         // stage. Do not publish leftovers from an interrupted writer.
@@ -361,7 +362,7 @@ priv fn compose(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
     if std.sys.Fs.exists(dir)? { fail reject("directory_exists") }
     if std.sys.Fs.exists(stage)? { fail reject("compose_stage") }
     let (config, inputs) = compose_request(bytes)?
-    let expected = declaration(config.text, config.distance, config.numeric, config.groups)
+    let expected = declaration(config.text, config.distance, config.numeric, config.groups, config.columns)
     let maps: Vec<std.ReadMap> = []
     defer close_maps(move maps)
     let sources = compose_sources(inputs, expected, dir, mut maps)?

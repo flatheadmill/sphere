@@ -1,0 +1,95 @@
+namespace sphere
+
+// Physical access after manifest validation. These functions also serve
+// audit and merge, which must see deleted slots, not a query selection.
+priv fn field_record(seg: Segment, field: u64) -> [u8] from { seg } fails { Rejection } {
+    if seg.version != 6 || field >= word(seg.manifest, 104) { fail reject("column_field") }
+    let start = DOMAIN_HEADER + field * FIELD_BYTES
+    seg.manifest[start..start + FIELD_BYTES]
+}
+
+priv fn physical_leaf(seg: Segment, field: u64) -> LeafBytes from { seg } fails { Rejection } {
+    leaf_bytes(seg.arena, field_record(seg, field)?)?
+}
+
+priv fn scalar_slot(bytes: LeafBytes, row: u64) -> Option<[u8]> from { bytes } fails { Rejection } {
+    if row >= bytes.presence.len || bytes.offsets.len == 0 { fail reject("column_row") }
+    if bytes.presence[row] == 0 { return .None }
+    let a = word(bytes.offsets, row * 8)
+    let b = word(bytes.offsets, row * 8 + 8)
+    if a > b || b > bytes.data.len { fail reject("column_offset") }
+    .Some(bytes.data[a..b])
+}
+
+priv fn vector_view(bytes: LeafBytes, dimension: u64) -> VectorColumn from { bytes } {
+    VectorColumn { rows: bytes.presence.len, dimension,
+        presence: bytes.presence, payload: bytes.data }
+}
+
+priv fn copy_leaf(mut dest: LeafBuilder, source: LeafBytes, row: u64) fails { Rejection } {
+    if dest.kind == DOMAIN_VECTOR {
+        vector_copy(mut dest.presence, mut dest.data, dest.dimension,
+            vector_view(source, dest.dimension), row)?
+    } else if scalar_slot(source, row)? is .Some(value) {
+        append_scalar(mut dest, true, value)
+    } else {
+        append_scalar(mut dest, false, "")
+    }
+}
+
+// Enter from the same unmasked row loop as ordinals and envelopes.
+// Every sibling receives the entire original run in its original order.
+priv fn copy_parent(mut leaves: Vec<LeafBuilder>, seg: Segment, row: u64) fails { Rejection } {
+    let roots = word(seg.manifest, 96)
+    if word(seg.manifest, 104) != leaves.len() { fail reject("column_fields") }
+    for field in 0..roots {
+        copy_leaf(mut leaves[field], physical_leaf(seg, field)?, row)?
+    }
+    if roots < leaves.len() {
+        let (a, b) = span_of(read_group(seg.groups, 0, seg.rows)?, row)?
+        for field in roots..leaves.len() {
+            let source = physical_leaf(seg, field)?
+            for child in a..b { copy_leaf(mut leaves[field], source, child)? }
+        }
+    }
+}
+
+priv fn audit_scalar(bytes: LeafBytes, row: u64, present: bool, expected: [u8]) fails { Rejection } {
+    if scalar_slot(bytes, row)? is .Some(value) {
+        if !present || std.bytes.cmp(value, expected) != .Equal { fail reject("column_value") }
+    } else if present { fail reject("column_value") }
+}
+
+priv fn audit_roots(seg: Segment, row: u64, root: std.json.DocNode, c: ColumnConfig)
+    fails { Rejection } {
+    let unused: u64 = 0
+    for field in 0..c.roots.len() {
+        let f = c.roots[field]
+        let expected = root_value(root.get("properties"), f, 0, mut unused, true)?
+        let bytes = physical_leaf(seg, field)?
+        if f.kind != "vector" {
+            audit_scalar(bytes, row, expected.present, expected.scalar)?
+        } else if vector_row(vector_view(bytes, f.dimension ?? 0), row)? is .Some(data) {
+            let .Some(v) = expected.vector else { fail reject("column_vector") }
+            for i in 0..v.len() {
+                if v[i].to_bits() != std.bytes.load_u32_le(data, i * 4) { fail reject("column_vector") }
+            }
+        } else if expected.present { fail reject("column_vector") }
+    }
+}
+
+priv fn audit_children(seg: Segment, row: u64, keys: [Vec<u8>]) fails { Rejection } {
+    let roots = word(seg.manifest, 96)
+    let next: u64 = 0
+    for i in roots..word(seg.manifest, 104) {
+        let bytes = physical_leaf(seg, i)?
+        if next < keys.len && std.bytes.load_u32_be(keys[next], 1).to_u64() == i - roots {
+            let key = keys[next].view_of()
+            audit_scalar(bytes, row, true, key[5..key.len])?
+            next += 1
+        } else {
+            audit_scalar(bytes, row, false, "")?
+        }
+    }
+    if next != keys.len { fail reject("column_child") }
+}

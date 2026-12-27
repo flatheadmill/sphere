@@ -30,7 +30,7 @@ priv fn admit(mut doc: std.json.Doc, mut g: Geometry, bytes: [u8]) fails { Rejec
 priv fn scan(data: [u8], output: str, mode: u8, scheme: u64) needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Rejection } {
     let result = build_batch(data, 0, 0, std.u64.MAX, std.u64.MAX, mode, scheme, output != "", true,
-        .None, .None, .None, .None)?
+        .None, .None, .None, .None, .None)?
     if output != "" { std.sys.Fs.write_atomic(output, result.data)? }
     let counts = result.counts
     let errors = counts[0]
@@ -49,7 +49,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
         return
     }
     if args[0] == "init" && (args.len() == 2 || args.len() == 3) {
-        let config = DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None }
+        let config = DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None, columns: .None }
         if args.len() == 3 {
             let data = std.sys.Fs.read(args[2])?
             config = read_declaration(data)?

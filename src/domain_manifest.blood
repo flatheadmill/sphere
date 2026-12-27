@@ -1,0 +1,265 @@
+namespace sphere
+
+// SPHERE16. Sections 0..14 retain their old meaning. Section 15 consists
+// of a 128-byte header, 112 bytes per field and zero or one 80-byte index
+// descriptor. All words little-endian u64. Section 16 packs each field's
+// presence, offsets and values consecutively, without alignment gaps.
+priv const DOMAIN_HEADER: u64 = 128
+priv const FIELD_BYTES: u64 = 112
+priv const INDEX_BYTES: u64 = 80
+priv const NO_REF: u64 = std.u64.MAX
+
+// The containing stamped segment binds ordinals, identity and all sections.
+// This intrinsic binding covers the canonical declaration and immutable
+// envelope and ownership bytes, so compose can rebase ordinals unchanged.
+priv fn domain_header(config: [u8], envelopes: Table, groups: Table,
+    roots: u64, count: u64, indexes: u64) -> std.bytes.Bytes fails { Rejection } {
+    let rows = envelopes.offsets.len / 8 - 1
+    let declared = std.hash.xxh64(config, 0)
+    let contents = std.hash.xxh64(envelopes.data, std.hash.xxh64(envelopes.offsets, declared))
+    let grouped = groups.offsets.len == 16
+    let children: u64 = 0
+    if grouped {
+        let group = read_group(groups, 0, rows)?
+        children = group.count
+        contents = std.hash.xxh64(group.starts, contents)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("SPHCOL01")
+    out.push_u64_le(6)
+    out.push_u64_le(declared)
+    out.push_u64_le(contents)
+    out.push_u64_le(if grouped { 2 } else { 1 })
+    out.push_u64_le(0) // distinguished root, no parent or ownership table
+    out.push_u64_le(rows)
+    out.push_u64_le(if grouped { 1 } else { NO_REF })
+    out.push_u64_le(if grouped { 0 } else { NO_REF }) // parent
+    out.push_u64_le(if grouped { 0 } else { NO_REF }) // groups[0].path
+    out.push_u64_le(if grouped { 14 } else { NO_REF }) // group.starts in section 14
+    out.push_u64_le(children)
+    out.push_u64_le(roots)
+    out.push_u64_le(count)
+    out.push_u64_le(16)
+    out.push_u64_le(indexes)
+    move out
+}
+
+@derive(Copy)
+priv struct LeafBytes {
+    presence: [u8]
+    offsets: [u8]
+    data: [u8]
+}
+
+// Expected and actual manifests share the encoder, not a permissive decoder.
+// Logical kinds 1/2/3 use encodings UTF8-v1 / ordered_decimal-v1 / dense
+// little-endian f32 squared-L2-v1, respectively. Presence 1 = byte per
+// logical row, omission only. A vector has no offset table.
+priv fn field_entry(mut out: std.bytes.Bytes, field: u64, kind: u64, dimension: u64,
+    at: u64, bytes: LeafBytes) {
+    let start = out.len()
+    let child = field >= word(out, 96)
+    let rows = word(out, if child { 88 } else { 48 })
+    out.push_u64_le(field)
+    out.push_u64_le(if child { 1 } else { 0 })
+    out.push_u64_le(rows)
+    out.push_u64_le(kind)
+    out.push_u64_le(256 + kind)
+    out.push_u64_le(1)
+    out.push_u64_le(dimension)
+    out.push_u64_le(at)
+    out.push_u64_le(bytes.presence.len)
+    out.push_u64_le(at + bytes.presence.len)
+    out.push_u64_le(bytes.offsets.len)
+    out.push_u64_le(at + bytes.presence.len + bytes.offsets.len)
+    out.push_u64_le(bytes.data.len)
+    let seed = std.hash.xxh64(out.view_of()[start..out.len()], word(out, 24))
+    let flags = std.hash.xxh64(bytes.presence, seed)
+    let digest = std.hash.xxh64(bytes.data, std.hash.xxh64(bytes.offsets, flags))
+    out.push_u64_le(digest)
+}
+
+// Flat has a source, not a topology. Absent is also legal. No built
+// version, including built-empty, is supported by this reader.
+priv fn flat_index(mut out: std.bytes.Bytes, field: u64) {
+    let digest = word(out, DOMAIN_HEADER + FIELD_BYTES * field + 104)
+    for value in [0u64, 1, 1, 0, field, 0, 0, digest, NO_REF, 0] {
+        out.push_u64_le(value)
+    }
+}
+
+priv fn seal_domains(mut b: Builder, config: [u8], roots: u64, leaves: [LeafBuilder])
+    fails { Rejection } {
+    let vector: u64 = NO_REF
+    for i in 0..roots { if leaves[i].kind == DOMAIN_VECTOR { vector = i } }
+    let env = Table { offsets: b.envelopes.offsets.view_of(), data: b.envelopes.data.view_of() }
+    let groups = Table { offsets: b.groups.offsets.view_of(), data: b.groups.data.view_of() }
+    let out = domain_header(config, env, groups, roots, leaves.len, if vector == NO_REF { 0 } else { 1 })?
+    let arena = std.bytes.Bytes.new()
+    for i in 0..leaves.len {
+        let leaf = leaves[i]
+        let bytes = LeafBytes { presence: leaf.presence.view_of(), offsets: leaf.offsets.view_of(),
+            data: leaf.data.view_of() }
+        let rows = if i < roots { word(out, 48) } else { word(out, 88) }
+        if bytes.presence.len != rows { fail reject("column_length") }
+        field_entry(mut out, i, leaf.kind, leaf.dimension, arena.len(), bytes)
+        arena.push_bytes(bytes.presence)
+        arena.push_bytes(bytes.offsets)
+        arena.push_bytes(bytes.data)
+    }
+    if vector != NO_REF { flat_index(mut out, vector) }
+    b.manifest = move out
+    b.arena = move arena
+}
+
+priv fn component(arena: [u8], start: u64, size: u64) -> [u8] from { arena } fails { Rejection } {
+    if start > arena.len || size > arena.len - start { fail reject("column_extent") }
+    arena[start..start + size]
+}
+
+priv fn leaf_bytes(arena: [u8], entry: [u8]) -> LeafBytes from { arena } fails { Rejection } {
+    LeafBytes {
+        presence: component(arena, word(entry, 56), word(entry, 64))?,
+        offsets: component(arena, word(entry, 72), word(entry, 80))?,
+        data: component(arena, word(entry, 88), word(entry, 96))?
+    }
+}
+
+priv fn check_leaf(bytes: LeafBytes, kind: u64, dimension: u64, rows: u64)
+    fails { Rejection } {
+    if bytes.presence.len != rows { fail reject("column_length") }
+    if kind == DOMAIN_VECTOR {
+        if bytes.offsets.len != 0 { fail reject("column_extent") }
+        let _ = vector_column(rows, dimension, bytes.presence, bytes.data)?
+        return
+    }
+    let _ = table(rows, bytes.offsets, bytes.data)?
+    let start: u64 = 0
+    for row in 0..rows {
+        let end = word(bytes.offsets, (row + 1) * 8)
+        if end < start || end > bytes.data.len { fail reject("column_offset") }
+        let flag = bytes.presence[row]
+        if flag > 1 || (flag == 0 && start != end) { fail reject("column_presence") }
+        if flag == 1 && kind == DOMAIN_NUMBER && start == end { fail reject("column_number") }
+        start = end
+    }
+}
+
+// Counts, roles, layout, encodings and component digests must all match.
+// Never size an allocation from a manifest count or sum unchecked extents.
+priv fn check_domains(seg: Segment) fails { Rejection } {
+    let d = segment_config(seg)?
+    let .Some(c) = d.columns else { fail reject("column_config") }
+    let roots = c.roots.len()
+    let count = roots
+    if d.groups is .Some(list) {
+        count += list[0].children.len()
+        let g = read_group(seg.groups, 0, seg.rows)?
+        for row in 0..seg.rows { let _ = span_of(g, row)? }
+    }
+    let m = seg.manifest
+    let end = DOMAIN_HEADER + FIELD_BYTES * count
+    if m.len < end { fail reject("column_manifest") }
+    let indexes = word(m, 120)
+    if indexes > 1 || m.len != end + INDEX_BYTES * indexes { fail reject("column_manifest") }
+    let config = declaration(d.text, d.distance, d.numeric, d.groups, d.columns)
+    let expected = domain_header(config, seg.envelopes, seg.groups, roots, count, indexes)?
+    let at: u64 = 0
+    let vector = NO_REF
+    for i in 0..count {
+        let kind: u64 = 0
+        let dimension: u64 = 0
+        if i < roots {
+            kind = leaf_kind(c.roots[i].kind)
+            dimension = c.roots[i].dimension ?? 0
+            if kind == DOMAIN_VECTOR { vector = i }
+        } else if d.groups is .Some(list) {
+            kind = leaf_kind(list[0].children[i - roots].kind)
+        }
+        let p = DOMAIN_HEADER + FIELD_BYTES * i
+        let entry = m[p..p + FIELD_BYTES]
+        let bytes = leaf_bytes(seg.arena, entry)?
+        for offset in [56u64, 72, 88] {
+            if word(entry, offset) != at { fail reject("column_extent") }
+            at += word(entry, offset + 8)
+        }
+        check_leaf(bytes, kind, dimension, word(expected, if i < roots { 48 } else { 88 }))?
+        field_entry(mut expected, i, kind, dimension, word(entry, 56), bytes)
+    }
+    if at != seg.arena.len { fail reject("column_extent") }
+    if std.bytes.cmp(expected, m[0..end]) != .Equal { fail reject("column_binding") }
+    if indexes != 0 {
+        // Only an unknown optional, component-free extension can be ignored.
+        if word(m, end + 8) != 1 && word(m, end) == 1 &&
+            word(m, end + 64) == NO_REF && word(m, end + 72) == 0 { return }
+        if vector == NO_REF { fail reject("column_index") }
+        flat_index(mut expected, vector)
+        if std.bytes.cmp(expected, m) != .Equal { fail reject("column_index") }
+    }
+}
+
+priv fn accepts_manifest(b: Builder, config: str) -> bool {
+    // Recompute the outer hashes. These negatives must fail inside the
+    // manifest checks, not because the enclosing file has a stale stamp.
+    let data = assemble(b, 0, 0, config, 6)
+    try {
+        let _ = open_segment(data, false)?
+        true
+    } catch { Rejection { .. } => false }
+}
+
+test "empty vector, field binding, checked spans and flat versus missing topology" {
+    let d = read_declaration(r#"{"columns":{"budget":8192,"roots":[{"path":["v"],"kind":"vector","dimension":2}]}}"#)?
+    let .Some(c) = d.columns else { fail reject("columns") }
+    let config = declaration(d.text, d.distance, d.numeric, d.groups, d.columns)
+    let leaves = domain_builders(c, d.groups)
+    let b = builder()
+    seal_domains(mut b, config, 1, leaves.view_of())?
+    assert accepts_manifest(b, config)
+    assert !accepts_manifest(b, r#"{"columns":{"budget":8192,"roots":[{"path":["w"],"kind":"vector","dimension":2}]}}"#)
+    let index = DOMAIN_HEADER + FIELD_BYTES
+    for p in [16u64, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120,
+        DOMAIN_HEADER, DOMAIN_HEADER + 8, DOMAIN_HEADER + 16, DOMAIN_HEADER + 24,
+        DOMAIN_HEADER + 32, DOMAIN_HEADER + 40, DOMAIN_HEADER + 48, DOMAIN_HEADER + 56,
+        DOMAIN_HEADER + 64, DOMAIN_HEADER + 72, DOMAIN_HEADER + 80, DOMAIN_HEADER + 88,
+        DOMAIN_HEADER + 96, DOMAIN_HEADER + 104, index + 8, index + 16, index + 24,
+        index + 32, index + 40, index + 48, index + 56, index + 64, index + 72] {
+        let previous = word(b.manifest, p)
+        b.manifest.put_u64_le(p, previous ^ std.u64.MAX)
+        assert !accepts_manifest(b, config)
+        b.manifest.put_u64_le(p, previous)
+    }
+    for state in [1u64, 2] {
+        b.manifest.put_u64_le(index + 24, state)
+        assert !accepts_manifest(b, config)
+    }
+    b.manifest.put_u64_le(index + 24, 0)
+    b.manifest.put_u64_le(index + 8, 99)
+    assert !accepts_manifest(b, config)
+    b.manifest.put_u64_le(index, 1)
+    assert accepts_manifest(b, config)
+    b.manifest.truncate(index)
+    assert !accepts_manifest(b, config)
+    b.manifest.put_u64_le(120, 0)
+    assert accepts_manifest(b, config)
+}
+
+test "missing and present empty scalars differ; interior offsets cannot decrease" {
+    let b = leaf_builder(DOMAIN_STRING, 0)
+    append_scalar(mut b, false, "")
+    append_scalar(mut b, true, "")
+    append_scalar(mut b, true, "x")
+    let bytes = LeafBytes { presence: b.presence.view_of(), offsets: b.offsets.view_of(),
+        data: b.data.view_of() }
+    check_leaf(bytes, DOMAIN_STRING, 0, 3)?
+    assert scalar_slot(bytes, 0)? is .None
+    let .Some(s) = scalar_slot(bytes, 1)? else { fail reject("column_value") }
+    assert s.len == 0
+    let bad = std.bytes.Bytes.new()
+    for n in [0u64, 1, 0, 1] { bad.push_u64_le(n) }
+    assert try {
+        check_leaf(LeafBytes { presence: [1, 1, 1], offsets: bad.view_of(), data: bytes.data },
+            DOMAIN_STRING, 0, 3)?
+        false
+    } catch { Rejection { reason } => reason == "column_offset" }
+}

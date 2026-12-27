@@ -1,0 +1,101 @@
+namespace sphere
+
+priv const DOMAIN_STRING: u64 = 1
+priv const DOMAIN_NUMBER: u64 = 2
+priv const DOMAIN_VECTOR: u64 = 3
+
+priv fn leaf_kind(kind: str) -> u64 {
+    if kind == "string" { DOMAIN_STRING }
+    else if kind == "number" { DOMAIN_NUMBER }
+    else { DOMAIN_VECTOR }
+}
+
+priv struct LeafBuilder {
+    kind: u64
+    dimension: u64
+    presence: std.bytes.Bytes
+    offsets: std.bytes.Bytes
+    data: std.bytes.Bytes
+}
+
+priv fn leaf_builder(kind: u64, dimension: u64) -> LeafBuilder {
+    let offsets = std.bytes.Bytes.new()
+    if kind != DOMAIN_VECTOR { offsets.push_u64_le(0) }
+    LeafBuilder { kind, dimension, presence: std.bytes.Bytes.new(),
+        offsets: move offsets, data: std.bytes.Bytes.new() }
+}
+
+priv fn domain_builders(c: ColumnConfig, groups: Option<Vec<GroupConfig>>) -> Vec<LeafBuilder> {
+    let result: Vec<LeafBuilder> = []
+    for f in c.roots { result.push(leaf_builder(leaf_kind(f.kind), f.dimension ?? 0)) }
+    if groups is .Some(list) {
+        for f in list[0].children { result.push(leaf_builder(leaf_kind(f.kind), 0)) }
+    }
+    move result
+}
+
+priv fn append_scalar(mut b: LeafBuilder, present: bool, data: [u8]) {
+    b.presence.push_byte(if present { 1 } else { 0 })
+    b.data.push_bytes(data)
+    b.offsets.push_u64_le(b.data.len())
+}
+
+// Observation keys are in declared child order. Omitted children have
+// no posting key, but do have a slot. Keep the value, not its five-byte
+// dictionary prefix. Empty strings and missing values have equal extents.
+priv fn append_children(mut leaves: Vec<LeafBuilder>, roots: u64, rows: [Observation]) {
+    for row in rows {
+        let next: u64 = 0
+        for i in roots..leaves.len() {
+            if next < row.keys.len() && std.bytes.load_u32_be(row.keys[next], 1).to_u64() == i - roots {
+                let key = row.keys[next].view_of()
+                append_scalar(mut leaves[i], true, key[5..key.len])
+                next += 1
+            } else {
+                append_scalar(mut leaves[i], false, "")
+            }
+        }
+    }
+}
+
+priv fn append_slot_vector(mut leaf: LeafBuilder, value: Option<Vec<f32>>) fails { Rejection } {
+    vector_append(mut leaf.presence, mut leaf.data, leaf.dimension, value)?
+}
+
+// This path has at most one group and one vector. Validate all siblings
+// before vector_append (itself validate-then-append). No fallible work
+// follows the first mutation; failure never exposes part of a parent.
+priv fn add_domain(mut leaves: Vec<LeafBuilder>, mut builders: Vec<GroupBuilder>,
+    root: std.json.DocNode, c: ColumnConfig, groups: Option<Vec<GroupConfig>>,
+    capacity: u64, mut remaining: u64) -> bool fails { Rejection } {
+    let cost = parent_charge(capacity, root, c, groups)?
+    if cost > remaining { return false }
+    let slots: Vec<RootValue> = []
+    let unused: u64 = 0
+    for f in c.roots {
+        slots.push(root_value(root.get("properties"), f, 0, mut unused, true)?)
+    }
+    let rows: Vec<Observation> = []
+    if groups is .Some(list) {
+        rows = observations(root, list[0])?
+        if rows.len() > 0xffffffff { fail reject("group_limit") }
+        if rows.len() > 0xffffffff - builders[0].count { return false }
+    }
+    for i in 0..slots.len() {
+        if leaves[i].kind == DOMAIN_VECTOR {
+            append_slot_vector(mut leaves[i], slots[i].vector)?
+            break
+        }
+    }
+    for i in 0..slots.len() {
+        if leaves[i].kind != DOMAIN_VECTOR {
+            append_scalar(mut leaves[i], slots[i].present, slots[i].scalar)
+        }
+    }
+    if groups is .Some(_) {
+        append_children(mut leaves, slots.len(), rows.view_of())
+        append_group(mut builders[0], rows.view_of())
+    }
+    remaining -= cost
+    true
+}

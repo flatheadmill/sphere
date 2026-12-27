@@ -11,11 +11,19 @@ priv struct Batch {
 // both limits. An oversized record is consumed without parsing it.
 priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
     mode: u8, scheme: u64, index: bool, stream: bool, config: Option<TextConfig>,
-    distance: Option<DistanceModel>, numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>)
+    distance: Option<DistanceModel>, numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>,
+    columns: Option<ColumnConfig>)
     -> Batch needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
-    let fields = property_fields(numeric, groups)?
+    let fields = property_fields(numeric, groups, columns)?
     let builders: Vec<GroupBuilder> = []
     for i in 0..fields.groups.len() { builders.push(group_builder()) }
+    let leaves: Vec<LeafBuilder> = []
+    let capacity: u64 = 0
+    if columns is .Some(c) {
+        capacity = domain_capacity(c, groups)?
+        leaves = domain_builders(c, groups)
+    }
+    let remaining = capacity
     let b = builder()
     let terms = dictionary()
     let lexical = dictionary()
@@ -40,7 +48,13 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
             if g.vertices.len() > 0x7fffffff { fail reject("too_many_positions") }
             property_keys(mut keys, doc.root(), fields)?
             if config is .Some(c) { text_keys(mut analyzed, doc.root(), c)? }
-            if groups is .Some(list) {
+            if columns is .Some(c) {
+                if !add_domain(mut leaves, mut builders, doc.root(), c, groups, capacity, mut remaining)? {
+                    // Leave both the source offset and ordinal unconsumed.
+                    row -= 1
+                    break
+                }
+            } else if groups is .Some(list) {
                 if !add_groups(mut builders, list.view_of(), doc.root())? {
                     row -= 1
                     break
@@ -76,8 +90,10 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
             write_terms(mut table, group.terms)
             write_group(mut b.groups, group.starts, group.count, table)?
         }
-        data = assemble(b, row, scheme, declaration(config, distance, numeric, groups),
-            version(config, distance, numeric, groups))
+        let declared = declaration(config, distance, numeric, groups, columns)
+        if columns is .Some(c) { seal_domains(mut b, declared, c.roots.len(), leaves.view_of())? }
+        data = assemble(b, row, scheme, declared,
+            version(config, distance, numeric, groups, columns))
     }
     Batch { next: at, counts, errors: move errors, data: move data }
 }
@@ -149,7 +165,7 @@ priv fn source_prefix(fd: std.os.Fd, data: [u8], c: Checkpoint) -> std.hash.Xxh6
 
 priv fn check_staged(dir: str, inv: Inventory, c: Checkpoint)
     needs { std.sys.Fs } fails { Rejection, std.sys.IoError, std.os.Errno } {
-    let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
+    let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups, inv.columns)
     for e in c.entries {
         let map = map_artifact(dir, inv.directory, e.file)?
         defer std.ReadMap.close(move map)?
@@ -232,7 +248,7 @@ priv fn partition(dir: str, mut inv: Inventory, mut c: Checkpoint, data: [u8],
     while c.offset < data.len {
         let base = c.receipt.base + c.receipt.records
         let b = build_batch(data, c.offset, base, c.receipt.batch, c.receipt.budget, E7, ANCHOR,
-            true, false, inv.text, inv.distance, inv.numeric, inv.groups)?
+            true, false, inv.text, inv.distance, inv.numeric, inv.groups, inv.columns)?
         source.update(data[c.offset..b.next])
         c.offset = b.next
         c.prefix = source.finish()

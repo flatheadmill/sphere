@@ -8,9 +8,11 @@ priv const NUMBER: u8 = 7
 priv struct PropertyFields {
     ids: Map<Vec<u8>, u32>
     groups: Vec<Vec<u8>>
+    vector: std.bytes.Bytes
 }
 
-priv fn property_fields(config: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>)
+priv fn property_fields(config: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>,
+    columns: Option<ColumnConfig>)
     -> PropertyFields fails { Rejection } {
     let ids: Map<Vec<u8>, u32> = Map.new()
     if config is .Some(c) {
@@ -32,7 +34,20 @@ priv fn property_fields(config: Option<NumericConfig>, groups: Option<Vec<GroupC
             paths.push(key.into_vec())
         }
     }
-    PropertyFields { ids: move ids, groups: move paths }
+    let vector = std.bytes.Bytes.new()
+    if columns is .Some(c) {
+        for field in c.roots {
+            if field.kind == "vector" {
+                for name in field.path { key_part(mut vector, name) }
+            }
+        }
+    }
+    PropertyFields { ids: move ids, groups: move paths, vector: move vector }
+}
+
+priv fn vector_path(fields: PropertyFields, path: [u8]) -> bool {
+    let n = fields.vector.len()
+    n > 0 && path.len >= n && std.bytes.cmp(path[0..n], fields.vector) == .Equal
 }
 
 priv fn field_number(fields: PropertyFields, path: [u8]) -> Option<u32> {

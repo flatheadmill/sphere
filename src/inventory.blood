@@ -59,6 +59,7 @@ priv struct Inventory {
     @std.Json(default: true) distance: Option<DistanceModel>
     @std.Json(default: true) numeric: Option<NumericConfig>
     @std.Json(default: true) groups: Option<Vec<GroupConfig>>
+    @std.Json(default: true) columns: Option<ColumnConfig>
 }
 
 priv fn filename(dir: str, db: u64, key: u64) -> str {
@@ -102,10 +103,24 @@ priv fn write_parts(path: str, data: [u8], sections: [[u8]]) needs { std.sys.Fs,
 }
 
 priv fn inventory_format(inv: Inventory) -> str {
+    if inv.columns is .Some(_) { return "SPHINV06" }
     if inv.groups is .Some(_) { return "SPHINV05" }
     if inv.numeric is .Some(_) { return "SPHINV04" }
     if inv.distance is .Some(_) { return "SPHINV03" }
     if inv.text is .Some(_) { "SPHINV02" } else { "SPHINV01" }
+}
+
+// The derived encoder spells absent optionals as null. Keep the existing
+// CURRENT and inspect spelling, with no extra member, through SPHINV05.
+priv fn inventory_json(inv: Inventory) -> str {
+    let body = std.json.encode(inv)
+    if inv.columns is .None {
+        if body.ends_with(",\"columns\":null}") {
+            let legacy = std.text.strip_suffix(body, ",\"columns\":null}") ?? ""
+            return "$legacy}"
+        }
+    }
+    move body
 }
 
 priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
@@ -115,7 +130,7 @@ priv fn publish(dir: str, mut inv: Inventory) needs { std.sys.Fs, Events }
     let key = reserve_name(dir, mut inv)?
     validate(inv)?
     let stage = filename(dir, inv.directory, key)
-    let body = std.json.encode(inv)
+    let body = inventory_json(inv)
     let buf = std.bytes.Bytes.new()
     buf.push_str(inventory_format(inv))
     buf.push_u64_le(std.hash.xxh64(body, 0))
@@ -149,7 +164,7 @@ priv fn empty_inventory(nonce: u64, move config: DirectoryConfig) -> Inventory {
     Inventory {
         directory: nonce, generation: 0, serial: 0, records: 0,
         live: 0, entries: [], receipts: [], text: move config.text, distance: config.distance,
-        numeric: move config.numeric, groups: move config.groups
+        numeric: move config.numeric, groups: move config.groups, columns: move config.columns
     }
 }
 
@@ -178,7 +193,7 @@ priv fn initialize(path: str, move config: DirectoryConfig) needs { std.sys.Fs, 
 }
 
 priv fn describe(inv: Inventory) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(std.json.encode(inv))?
+    std.sys.Stdio.write_out(inventory_json(inv))?
     std.sys.Stdio.write_out("\n")?
 }
 
@@ -197,7 +212,8 @@ priv fn validate(inv: Inventory) fails { Rejection } {
     if inv.text is .Some(c) { check_config(c)? }
     if inv.distance is .Some(d) { check_radius(d)? }
     check_groups(inv.groups, inv.text, inv.numeric)?
-    let _ = property_fields(inv.numeric, inv.groups)?
+    check_columns(inv.columns, inv.text, inv.numeric, inv.groups)?
+    let _ = property_fields(inv.numeric, inv.groups, inv.columns)?
     if inv.generation == 0 || inv.serial == 0 { fail reject("inventory_generation") }
     let seen: Map<u64, bool> = Map.new()
     let tokens: Map<str, bool> = Map.new()
@@ -269,7 +285,7 @@ priv fn map_artifact(dir: str, db: u64, file: Artifact) -> std.ReadMap from {}
 priv fn open_entry(inv: Inventory, e: Entry, data: [u8], config: str, audit: bool)
     -> Segment from { data } fails { Rejection } {
     let seg = open_segment(data, audit)?
-    if seg.version != version(inv.text, inv.distance, inv.numeric, inv.groups) ||
+    if seg.version != version(inv.text, inv.distance, inv.numeric, inv.groups, inv.columns) ||
         !same_declaration(seg.config, config) || !group_count_agrees(seg, inv.groups) {
         fail reject("segment_config")
     }
@@ -290,11 +306,8 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>)
         defer std.ReadMap.close(move log)?
         validate_log(r.log, log.view_of(), false)?
     }
-    let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
     for e in inv.entries {
         maps.push(map_artifact(dir, inv.directory, e.file)?)
-        let bytes = maps.view_of()[maps.len() - 1].view_of()
-        let _ = open_entry(inv, e, bytes, config, false)?
         if e.deleted != 0 {
             maps.push(map_artifact(dir, inv.directory, e.mask)?)
             validate_mask(e, maps.view_of()[maps.len() - 1].view_of())?
@@ -306,7 +319,21 @@ priv fn inventory_maps(dir: str, inv: Inventory, mut maps: Vec<std.ReadMap>)
 
 // No path in the inventory is opened again once the pin is released.
 // On local POSIX filesystems an unlinked file survives in its mappings.
+priv fn check_mapped_entries(inv: Inventory, maps: [std.ReadMap]) fails { Rejection } {
+    let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups, inv.columns)
+    for i in 0..inv.entries.len() {
+        let _ = open_entry(inv, inv.entries[i], maps[2 * i].view_of(), config, false)?
+    }
+}
+
 priv fn snapshot(dir: str, mut maps: Vec<std.ReadMap>, audit: bool) -> Inventory
+    needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let inv = pin_snapshot(dir, mut maps, audit)?
+    if !audit { check_mapped_entries(inv, maps.view_of())? }
+    move inv
+}
+
+priv fn pin_snapshot(dir: str, mut maps: Vec<std.ReadMap>, audit: bool) -> Inventory
     needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
     let pin = std.sys.Fs.lock_path("$dir/readers", .Shared)?
     defer std.sys.Fs.Lock.release(move pin)
@@ -361,6 +388,7 @@ priv fn mutate(dir: str, args: Vec<str>)
     let maps: Vec<std.ReadMap> = Vec.new()
     defer close_maps(move maps)
     inventory_maps(dir, inv, mut maps)?
+    check_mapped_entries(inv, maps.view_of())?
     let pending = active_add(dir, inv)?
     if args[2] == "add" {
         // The old segments need not stay mapped while building new ones.

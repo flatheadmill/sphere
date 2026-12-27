@@ -62,7 +62,7 @@ priv fn collect(mut keys: Vec<Vec<u8>>, mut path_key: std.bytes.Bytes, n: std.js
         let it = n.fields()
         while it.next(n) is .Some(field) {
             key_part(mut path_key, field.key())
-            if !group_path(fields, path_key) {
+            if !group_path(fields, path_key) && !vector_path(fields, path_key) {
                 collect(mut keys, mut path_key, field.value, fields)?
             }
             path_key.truncate(start)
@@ -183,7 +183,7 @@ test "numeric equality retains significant digits and distinguishes types" {
     let d = dictionary()
     let keys: Vec<Vec<u8>> = []
     let doc = std.json.Doc.parse(r#"{"properties":{"a.b":[3.308e3,3308.0,3308,"3308",true,9007199254740992,9007199254740993],"a":{"b":3308}}}"#)?
-    property_keys(mut keys, doc.root(), property_fields(.None, .None)?)?
+    property_keys(mut keys, doc.root(), property_fields(.None, .None, .None)?)?
     for key in keys { post(mut d, key, 7) }
     assert d.lists.len() == 6
     let t = column()

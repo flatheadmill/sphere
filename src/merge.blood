@@ -206,9 +206,11 @@ priv fn reserve_payloads(mut b: Builder, maps: [std.ReadMap]) fails { Rejection 
     b.envelopes.data.reserve(envelopes)
 }
 
-priv fn merged(maps: [std.ReadMap]) -> Builder fails { Rejection } {
+priv fn merged(maps: [std.ReadMap], inv: Inventory, config: [u8]) -> Builder fails { Rejection } {
     let b = builder()
     reserve_payloads(mut b, maps)?
+    let leaves: Vec<LeafBuilder> = []
+    if inv.columns is .Some(c) { leaves = domain_builders(c, inv.groups) }
     let inputs: Vec<Input> = []
     let cells: Vec<[u8]> = []
     let terms: Vec<Table> = []
@@ -225,6 +227,7 @@ priv fn merged(maps: [std.ReadMap]) -> Builder fails { Rejection } {
         groups.push(seg.groups)
         for row in 0..seg.rows {
             if masked(mask, row) { continue }
+            if seg.version == 6 { copy_parent(mut leaves, seg, row)? }
             b.ordinals.push_u64_le(word(seg.ordinals, 8 * row))
             b.geometry.data.push_bytes(item(seg.geometry, row)?)
             finish(mut b.geometry)
@@ -240,6 +243,7 @@ priv fn merged(maps: [std.ReadMap]) -> Builder fails { Rejection } {
     for id in 0..(groups[0].offsets.len / 8 - 1) {
         merge_group(mut b.groups, inputs.view_of(), groups.view_of(), id)?
     }
+    if inv.columns is .Some(c) { seal_domains(mut b, config, c.roots.len(), leaves.view_of())? }
     move b
 }
 
@@ -257,10 +261,10 @@ priv fn merge_segments(dir: str, mut inv: Inventory, maps: [std.ReadMap], args: 
         if rows != 0 {
             let base = if start == 0 { 0u64 } else { inv.entries[start].base }
             let records = if end == inv.entries.len() { inv.records } else { inv.entries[end - 1].end }
-            let b = merged(maps[2 * start..2 * end])?
-            let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
+            let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups, inv.columns)
+            let b = merged(maps[2 * start..2 * end], inv, config)?
             let all = columns(b, config)
-            let format = version(inv.text, inv.distance, inv.numeric, inv.groups)
+            let format = version(inv.text, inv.distance, inv.numeric, inv.groups, inv.columns)
             let sections = all[0..section_count(format)]
             let h = header(sections, records, ANCHOR, format)
             if word(h, 24) != rows || word(h, 40) > 0xffffffff ||

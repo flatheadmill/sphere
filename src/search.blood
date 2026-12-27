@@ -251,6 +251,7 @@ priv fn condition(mut key: std.bytes.Bytes, request: std.json.DocNode, path_keys
     fields: PropertyFields) fails { Rejection } {
     let path = std.bytes.Bytes.new()
     read_path(mut path, path_keys)?
+    if vector_path(fields, path) { fail reject("vector_leaf") }
     if group_path(fields, path) { fail reject("group_scope") }
     let .Some(value) = request.get("eq") else { fail reject("eq") }
     key = scalar_key(path, value, fields)?
@@ -364,7 +365,7 @@ priv fn query(seg: Segment, request: std.json.DocNode, compare: bool, fields: Pr
 priv fn queries(seg: Segment, compare: bool)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
     let c = segment_config(seg)?
-    let fields = property_fields(c.numeric, c.groups)?
+    let fields = property_fields(c.numeric, c.groups, c.columns)?
     let bytes = std.sys.Stdio.read_all_bytes(16777216)?
     let doc = std.json.Doc.new()
     parse(mut doc, bytes)?

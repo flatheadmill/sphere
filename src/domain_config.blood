@@ -1,0 +1,192 @@
+namespace sphere
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RootField {
+    path: Vec<str>
+    kind: str
+    @std.Json(default: true) dimension: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ColumnConfig {
+    budget: u64
+    roots: Vec<RootField>
+}
+
+// A deterministic charge for the new builders, staging and assembly copies,
+// not RSS. Input, dictionaries and merge auxiliary space are separate. Both
+// field counts are bounded by u32 before multiplying. Includes the manifest,
+// builder headers, initial scalar offsets and the initial child start.
+priv fn domain_capacity(c: ColumnConfig, groups: Option<Vec<GroupConfig>>) -> u64 fails { Rejection } {
+    let count = c.roots.len()
+    if count > 0xffffffff { fail reject("column_fields") }
+    if groups is .Some(list) {
+        if list.len() != 1 { fail reject("column_groups") }
+        count += list[0].children.len()
+    }
+    if count == 0 { fail reject("column_fields") }
+    let fixed = 2048 + 1024 * count
+    if fixed > c.budget { fail reject("column_budget") }
+    c.budget - fixed
+}
+
+priv fn check_columns(columns: Option<ColumnConfig>, text: Option<TextConfig>,
+    numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>) fails { Rejection } {
+    let .Some(c) = columns else { return }
+    let _ = domain_capacity(c, groups)?
+    let vector = false
+    for i in 0..c.roots.len() {
+        let f = c.roots[i]
+        let path = f.path.view_of()
+        if path.len == 0 { fail reject("column_path") }
+        for j in 0..i {
+            if overlaps(path, c.roots[j].path.view_of()) { fail reject("column_overlap") }
+        }
+        if groups is .Some(list) {
+            if overlaps(path, list[0].path.view_of()) { fail reject("column_overlap") }
+        }
+        let number = false
+        if numeric is .Some(n) {
+            for p in n.paths {
+                if overlaps(path, p.view_of()) {
+                    if f.kind != "number" || path.len != p.len() { fail reject("column_overlap") }
+                    number = true
+                }
+            }
+        }
+        if f.kind == "vector" {
+            if vector { fail reject("column_vectors") }
+            vector = true
+            let _ = vector_stride(f.dimension ?? 0)?
+            if text is .Some(t) {
+                for p in t.paths {
+                    if overlaps(path, p.view_of()) { fail reject("column_overlap") }
+                }
+            }
+        } else if f.dimension is .Some(_) || (f.kind != "string" && !number) {
+            fail reject("column_kind")
+        }
+    }
+}
+
+priv struct RootValue {
+    present: bool
+    scalar: std.bytes.Bytes
+    vector: Option<Vec<f32>>
+}
+
+// Unlike ordinary membership paths, no array traversal, even a singleton.
+// Only the staging pass converts values. The sizing pass allocates no payload.
+priv fn root_value(node: Option<std.json.DocNode>, f: RootField, depth: u64,
+    mut left: u64, stage: bool) -> RootValue fails { Rejection } {
+    let missing = RootValue { present: false, scalar: std.bytes.Bytes.new(), vector: .None }
+    if depth < f.path.len() {
+        if node is .Some(n) {
+            if n.is_object() { return root_value(n.get(f.path[depth]), f, depth + 1, mut left, stage)? }
+            if depth != 0 || !n.is_null() { fail reject("column_ancestor") }
+        }
+        return root_value(.None, f, f.path.len(), mut left, stage)?
+    }
+    if !stage {
+        if f.kind == "vector" { charge(mut left, 6, vector_row_cost(f.dimension ?? 0)?)? }
+        else { scalar_charge(mut left, f.kind, node, false)? }
+        return move missing
+    }
+    let .Some(value) = node else { return move missing }
+    let slot = RootValue { present: true, scalar: std.bytes.Bytes.new(), vector: .None }
+    if f.kind == "vector" {
+        slot.vector = .Some(vector_value(value, f.dimension ?? 0)?)
+    } else if f.kind == "number" {
+        if !value.is_number() { fail reject("column_number") }
+        ordered_decimal(mut slot.scalar, decimal(value.raw_bytes(), true)?)
+    } else {
+        let .Some(s) = value.as_str_bytes() else { fail reject("column_string") }
+        slot.scalar.push_bytes(s)
+    }
+    move slot
+}
+
+priv fn children_charge(mut left: u64, node: std.json.DocNode, g: GroupConfig, depth: u64)
+    fails { Rejection } {
+    if depth < g.path.len() {
+        if !node.is_object() { fail reject("group_ancestor") }
+        if node.get(g.path[depth]) is .Some(next) {
+            children_charge(mut left, next, g, depth + 1)?
+        }
+        return
+    }
+    if !node.is_array() { fail reject("group_array") }
+    let it = node.elems()
+    while it.next(node) is .Some(row) {
+        if !row.is_object() { fail reject("group_object") }
+        charge(mut left, 1, 64)?
+        for field in g.children {
+            scalar_charge(mut left, field.kind, row.get(field.name), true)?
+        }
+    }
+}
+
+priv fn charge(mut left: u64, units: u64, bytes: u64) fails { Rejection } {
+    if bytes > left / units { fail reject("column_budget") }
+    left -= units * bytes
+}
+
+// One presence byte and one trailing u64 offset, even when missing.
+// Six copies allowance, plus staging metadata. For an exact decimal the
+// ten bytes (tag, adjusted exponent, terminator) are inside the multiplier.
+priv fn scalar_charge(mut left: u64, kind: str, value: Option<std.json.DocNode>, child: bool)
+    fails { Rejection } {
+    charge(mut left, 1, 64 + 6 * 9)?
+    if value is .Some(v) {
+        if kind == "string" {
+            let .Some(s) = v.as_str_bytes() else {
+                fail reject(if child { "child_string" } else { "column_string" })
+            }
+            charge(mut left, 6, s.len)?
+        } else {
+            if !v.is_number() { fail reject(if child { "child_number" } else { "column_number" }) }
+            charge(mut left, 6, 10)?
+            charge(mut left, 6, v.raw_bytes().len)?
+        }
+    }
+}
+
+// Sizing walks the parsed source only: no child, decimal or vector staging.
+// Test against an empty batch first so an unfit parent is consumed once.
+priv fn parent_charge(capacity: u64, root: std.json.DocNode, c: ColumnConfig,
+    groups: Option<Vec<GroupConfig>>) -> u64 fails { Rejection } {
+    let left = capacity
+    charge(mut left, 1, 64)?
+    let .Some(props) = root.get("properties") else { fail reject("missing_properties") }
+    for f in c.roots {
+        let _ = root_value(.Some(props), f, 0, mut left, false)?
+    }
+    if groups is .Some(list) {
+        charge(mut left, 6, 4)?
+        if !props.is_null() { children_charge(mut left, props, list[0], 0)? }
+    }
+    capacity - left
+}
+
+test "domain charge counts omitted dense slots and literal decimal bytes before staging" {
+    let d = read_declaration(r#"{"columns":{"budget":5000,"roots":[{"path":["x"],"kind":"vector","dimension":2},{"path":["n"],"kind":"number"}]},"numeric":{"paths":[["n"]]}}"#)?
+    let .Some(c) = d.columns else { fail reject("columns") }
+    assert domain_capacity(c, d.groups)? == 904
+    let absent = std.json.Doc.parse(r#"{"properties":{}}"#)?
+    let present = std.json.Doc.parse(r#"{"properties":{"x":[0,0]}}"#)?
+    let decimal_value = std.json.Doc.parse(r#"{"properties":{"n":1.00e2}}"#)?
+    let base: u64 = 64 + 6 * 9 + 64 + 6 * 9
+    assert parent_charge(base, absent.root(), c, d.groups)? == base
+    assert parent_charge(base, present.root(), c, d.groups)? == base
+    assert parent_charge(904, decimal_value.root(), c, d.groups)? == base + 6 * (6 + 10)
+    assert try {
+        let _ = parent_charge(base - 1, absent.root(), c, d.groups)?
+        false
+    } catch { Rejection { reason } => reason == "column_budget" }
+    assert try {
+        let _ = read_declaration(r#"{"columns":{"budget":3071,"roots":[{"path":["s"],"kind":"string"}]}}"#)?
+        false
+    } catch { Rejection { reason } => reason == "column_budget" }
+}

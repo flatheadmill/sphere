@@ -19,6 +19,7 @@ priv struct DirectoryConfig {
     @std.Json(default: true) distance: Option<DistanceModel>
     @std.Json(default: true) numeric: Option<NumericConfig>
     @std.Json(default: true) groups: Option<Vec<GroupConfig>>
+    @std.Json(default: true) columns: Option<ColumnConfig>
 }
 
 priv fn check_radius(model: DistanceModel) fails { Rejection } {
@@ -33,8 +34,8 @@ priv fn read_declaration(raw: [u8]) -> DirectoryConfig fails { Rejection } {
     let n = doc.root()
     unique_keys(n)?
     if n.get("distance") is .None && n.get("text") is .None && n.get("numeric") is .None &&
-        n.get("groups") is .None {
-        return DirectoryConfig { text: .Some(read_config(raw)?), distance: .None, numeric: .None, groups: .None }
+        n.get("groups") is .None && n.get("columns") is .None {
+        return DirectoryConfig { text: .Some(read_config(raw)?), distance: .None, numeric: .None, groups: .None, columns: .None }
     }
     let c: DirectoryConfig = std.json.decode_bytes(raw) catch {
         std.json.Bad { .. } => fail reject("directory_config")
@@ -45,13 +46,16 @@ priv fn read_declaration(raw: [u8]) -> DirectoryConfig fails { Rejection } {
     else if n.get("distance") is .Some(_) { fail reject("directory_config") }
     if c.numeric is .None && n.get("numeric") is .Some(_) { fail reject("directory_config") }
     if c.groups is .None && n.get("groups") is .Some(_) { fail reject("directory_config") }
+    if c.columns is .None && n.get("columns") is .Some(_) { fail reject("directory_config") }
     check_groups(c.groups, c.text, c.numeric)?
-    let _ = property_fields(c.numeric, c.groups)?
+    check_columns(c.columns, c.text, c.numeric, c.groups)?
+    let _ = property_fields(c.numeric, c.groups, c.columns)?
     move c
 }
 
 priv fn version(text: Option<TextConfig>, distance: Option<DistanceModel>,
-    numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>) -> u8 {
+    numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>, columns: Option<ColumnConfig>) -> u8 {
+    if columns is .Some(_) { return 6 }
     if groups is .Some(_) { return 5 }
     if numeric is .Some(_) { return 4 }
     if distance is .Some(_) { return 3 }
@@ -61,8 +65,8 @@ priv fn version(text: Option<TextConfig>, distance: Option<DistanceModel>,
 // Keep the old spelling for text alone so a merge writes the same
 // bytes that a fresh build would write in an older directory.
 priv fn declaration(text: Option<TextConfig>, distance: Option<DistanceModel>,
-    numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>) -> str {
-    if distance is .None && numeric is .None && groups is .None {
+    numeric: Option<NumericConfig>, groups: Option<Vec<GroupConfig>>, columns: Option<ColumnConfig>) -> str {
+    if distance is .None && numeric is .None && groups is .None && columns is .None {
         if text is .Some(c) { return std.json.encode(c) }
         return ""
     }
@@ -71,6 +75,7 @@ priv fn declaration(text: Option<TextConfig>, distance: Option<DistanceModel>,
     if text is .Some(t) { members.push("\"text\":${std.json.encode(t)}") }
     if numeric is .Some(n) { members.push("\"numeric\":${std.json.encode(n)}") }
     if groups is .Some(g) { members.push("\"groups\":${std.json.encode(g)}") }
+    if columns is .Some(c) { members.push("\"columns\":${std.json.encode(c)}") }
     let body = std.text.join(members, ",")
     "{${body}}"
 }
@@ -81,12 +86,12 @@ priv fn same_declaration(stored: [u8], expected: str) -> bool {
     if std.bytes.cmp(stored, expected) == .Equal { return true }
     if stored.len == 0 || expected.is_empty() { return false }
     let c = read_declaration(stored) catch { Rejection { .. } => return false }
-    declaration(c.text, c.distance, c.numeric, c.groups) == expected
+    declaration(c.text, c.distance, c.numeric, c.groups, c.columns) == expected
 }
 
 test "the radius belongs to the directory, not to a request" {
     let c = read_declaration(r#"{"distance":{"radius_metres":6371000}}"#)?
-    let expected = declaration(c.text, c.distance, c.numeric, c.groups)
+    let expected = declaration(c.text, c.distance, c.numeric, c.groups, c.columns)
     assert same_declaration(r#"{"distance":{"radius_metres":6371000.0}}"#, expected)
     assert !same_declaration(r#"{"distance":{"radius_metres":3390000}}"#, expected)
     assert !same_declaration("", expected)

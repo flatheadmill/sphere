@@ -185,7 +185,7 @@ priv fn directory_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, comp
     }
     spatial_stats(plan, mut stats, mut spatial)
     if compare {
-        let fields = property_fields(inv.numeric, inv.groups)?
+        let fields = property_fields(inv.numeric, inv.groups, inv.columns)?
         check_directory(inv, maps, plan, rows.view_of(), fields, width)?
     }
     if !plan.exact_list { stats.exact.clear() }

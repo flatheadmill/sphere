@@ -489,7 +489,7 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         stats.text = .Some(move work.stats)
     }
     if compare {
-        let fields = property_fields(inv.numeric, inv.groups)?
+        let fields = property_fields(inv.numeric, inv.groups, inv.columns)?
         for i in 0..rows.len() {
             check_membership(plan, member(maps, i)?, mask_for(maps, i), rows[i], fields, inv.groups)?
         }

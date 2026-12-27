@@ -8,6 +8,7 @@ priv const CONFIG_SECTIONS: u64 = 13
 priv const GROUP_SECTIONS: u64 = 15
 
 priv fn header_len(n: u64) -> u64 { 64 + 16 * n + 8 }
+priv const DOMAIN_SECTIONS: u64 = 17
 priv const PROJECTION: u64 = 1
 priv const POLICY: u64 = 1
 
@@ -35,6 +36,8 @@ priv struct Builder {
     terms: Column
     lexical: Column
     groups: Column
+    manifest: std.bytes.Bytes
+    arena: std.bytes.Bytes
 }
 
 priv fn builder() -> Builder {
@@ -47,6 +50,8 @@ priv fn builder() -> Builder {
         terms: column()
         lexical: column()
         groups: column()
+        manifest: std.bytes.Bytes.new()
+        arena: std.bytes.Bytes.new()
     }
 }
 
@@ -66,14 +71,15 @@ priv fn padding(n: u64) -> u64 {
     (8 - n % 8) % 8
 }
 
-priv fn columns(b: Builder, config: [u8]) -> [[u8]; 15] from { b, config } {
+priv fn columns(b: Builder, config: [u8]) -> [[u8]; 17] from { b, config } {
     [
         b.ordinals.view_of(), b.geometry.offsets.view_of(), b.envelopes.offsets.view_of(),
         b.geometry.data.view_of(), b.envelopes.data.view_of(), b.cells.view_of(),
         b.terms.offsets.view_of(), b.terms.data.view_of(),
         b.balls.offsets.view_of(), b.balls.data.view_of(), config,
         b.lexical.offsets.view_of(), b.lexical.data.view_of(),
-        b.groups.offsets.view_of(), b.groups.data.view_of()
+        b.groups.offsets.view_of(), b.groups.data.view_of(),
+        b.manifest.view_of(), b.arena.view_of()
     ]
 }
 
@@ -87,7 +93,8 @@ priv fn header(sections: [[u8]], records: u64, scheme: u64, version: u8) -> std.
         2 => "SPHERE12"
         3 => "SPHERE13"
         4 => "SPHERE14"
-        _ => "SPHERE15"
+        5 => "SPHERE15"
+        _ => "SPHERE16"
     })
     out.push_u64_le(len)
     out.push_u64_le(PROJECTION)
@@ -105,6 +112,7 @@ priv fn header(sections: [[u8]], records: u64, scheme: u64, version: u8) -> std.
 
 priv fn section_count(version: u8) -> u64 {
     if version == 1 { PLAIN_SECTIONS }
+    else if version == 6 { DOMAIN_SECTIONS }
     else if version == 5 { GROUP_SECTIONS }
     else { CONFIG_SECTIONS }
 }
@@ -128,6 +136,7 @@ priv struct Table {
     data: [u8]
 }
 
+@derive(Copy)
 priv struct Segment {
     rows: u64
     records: u64
@@ -140,6 +149,8 @@ priv struct Segment {
     terms: Table
     lexical: Table
     groups: Table
+    manifest: [u8]
+    arena: [u8]
     config: [u8]
     version: u8
     stamp: u64
@@ -166,6 +177,14 @@ priv fn item(t: Table, row: u64) -> [u8] from { t } fails { Rejection } {
 }
 
 priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { Rejection } {
+    let seg = segment_view(data, audit, true)?
+    if seg.version == 6 { check_domains(seg)? }
+    seg
+}
+
+// member() only projects views from immutable mappings already validated
+// by the reader. Never redo linear column validation per request.
+priv fn segment_view(data: [u8], audit: bool, opening: bool) -> Segment from { data } fails { Rejection } {
     if data.len < 8 { fail reject("segment_header") }
     let magic = data[0..8]
     let version: u8 = if std.bytes.cmp(magic, "SPHERE11") == .Equal { 1 }
@@ -173,6 +192,7 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
         else if std.bytes.cmp(magic, "SPHERE13") == .Equal { 3 }
         else if std.bytes.cmp(magic, "SPHERE14") == .Equal { 4 }
         else if std.bytes.cmp(magic, "SPHERE15") == .Equal { 5 }
+        else if std.bytes.cmp(magic, "SPHERE16") == .Equal { 6 }
         else { fail reject("segment_header") }
     let n = section_count(version)
     let size = header_len(n)
@@ -186,13 +206,14 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
     let terms = word(data, 40)
     let scheme = word(data, 48)
     if rows > 0xffffffff || rows > records || scheme > 2 { fail reject("segment_counts") }
-    let sections: [[u8]; 15] = [data[0..0]; 15]
+    let sections: [[u8]; 17] = [data[0..0]; 17]
     let at = size
     for i in 0..n {
         let len = word(data, 64 + 8 * i)
         if len > data.len - at { fail reject("section_size") }
         sections[i] = data[at..at + len]
-        if (audit || i == 10) && word(data, 64 + (n + i) * 8) != std.hash.xxh64(sections[i], 0) {
+        let check = audit || i == 10 || (opening && version == 6 && (i == 0 || i >= 13))
+        if check && word(data, 64 + (n + i) * 8) != std.hash.xxh64(sections[i], 0) {
             if i == 10 { fail reject("segment_config") }
             fail reject("section_checksum")
         }
@@ -210,8 +231,8 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
     } else {
         table(0, sections[6][0..8], data[0..0])?
     }
-    let groups = if n == GROUP_SECTIONS {
-        if sections[13].len < 16 { fail reject("group_sections") }
+    let groups = if n >= GROUP_SECTIONS {
+        if sections[13].len < 8 || (version == 5 && sections[13].len < 16) { fail reject("group_sections") }
         let count = sections[13].len / 8 - 1
         let t = table(count, sections[13], sections[14])?
         for id in 0..count { let _ = read_group(t, id, rows)? }
@@ -224,7 +245,7 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
         geometry: table(rows, sections[1], sections[3])?,
         envelopes: table(rows, sections[2], sections[4])?,
         cells: sections[5], balls: table(rows, sections[8], sections[9])?,
-        terms: exact, lexical, groups, version, config: sections[10], stamp: word(data, size - 8)
+        terms: exact, lexical, groups, manifest: sections[15], arena: sections[16], version, config: sections[10], stamp: word(data, size - 8)
     }
     if audit { check_trees(seg)? }
     seg
@@ -247,10 +268,10 @@ test "open checks the directory before exposing records" {
 // A standalone segment has no inventory to check its declaration.
 priv fn segment_config(seg: Segment) -> DirectoryConfig fails { Rejection } {
     if seg.version == 1 {
-        return DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None }
+        return DirectoryConfig { text: .None, distance: .None, numeric: .None, groups: .None, columns: .None }
     }
     let c = read_declaration(seg.config)?
-    if seg.version != version(c.text, c.distance, c.numeric, c.groups) ||
+    if seg.version != version(c.text, c.distance, c.numeric, c.groups, c.columns) ||
         !group_count_agrees(seg, c.groups) { fail reject("segment_config") }
     move c
 }
@@ -286,8 +307,9 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
     let expected: u64 = 0
     let actual = if dump { 0u64 } else { audit_terms(seg.terms, seg.rows)? }
     let config: Option<TextConfig> = .None
-    let fields = property_fields(.None, .None)?
+    let fields = property_fields(.None, .None, .None)?
     let groups: Option<Vec<GroupConfig>> = .None
+    let columns: Option<ColumnConfig> = .None
     let tables: Vec<Group> = []
     let actual_children: u64 = 0
     let children: u64 = 0
@@ -295,13 +317,14 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
     let postings: u64 = 0
     if !dump && seg.config.len > 0 {
         let c = segment_config(seg)?
-        fields = property_fields(c.numeric, c.groups)?
+        fields = property_fields(c.numeric, c.groups, c.columns)?
         for id in 0..fields.groups.len() {
             let group = read_group(seg.groups, id, seg.rows)?
             actual_children += audit_terms(group.terms, group.count)?
             tables.push(group)
         }
         groups = move c.groups
+        columns = move c.columns
         config = move c.text
         if config is .Some(_) { require_analyzer()? }
         lexical = audit_terms(seg.lexical, seg.rows)?
@@ -330,6 +353,7 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
             if runs.len() > 0 {
                 check_node(nodes, root_node(runs.len()), g, runs.view_of())?
             }
+            if columns is .Some(c) { audit_roots(seg, row, doc.root(), c)? }
             property_keys(mut keys, doc.root(), fields)?
             terms += audit_keys(seg.terms, mut keys, row)?
             if groups is .Some(list) {
@@ -339,6 +363,7 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
                     let rows = observations(doc.root(), list[id])?
                     if b - a != rows.len() { fail reject("group_length") }
                     for i in 0..rows.len() {
+                        if seg.version == 6 { audit_children(seg, a + i, rows[i].keys.view_of())? }
                         children += audit_keys(group.terms, mut rows[i].keys, a + i)?
                     }
                 }

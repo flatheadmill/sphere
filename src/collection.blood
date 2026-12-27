@@ -5,7 +5,7 @@ priv fn masked(mask: [u8], row: u64) -> bool {
 }
 
 priv fn member(maps: [std.ReadMap], i: u64) -> Segment from { maps } fails { Rejection } {
-    open_segment(maps[2 * i].view_of(), false)?
+    segment_view(maps[2 * i].view_of(), false, false)?
 }
 
 priv fn mask_for(maps: [std.ReadMap], i: u64) -> [u8] from { maps } {
@@ -50,7 +50,7 @@ priv fn write_match(mut out: std.bytes.Bytes, mut scratch: MatchScratch, seg: Se
 priv fn collection_query(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode,
     compare: bool, workers: u64) needs { std.sys.Stdio, std.tasks.Tasks }
     fails { Rejection, std.sys.IoError } {
-    let fields = property_fields(inv.numeric, inv.groups)?
+    let fields = property_fields(inv.numeric, inv.groups, inv.columns)?
     if request.get("text") is .Some(_) || request.get("range") is .Some(_) ||
         request.get("exists") is .Some(_) || request.get("exact") is .Some(_) ||
         request.get("within") is .Some(_) ||
@@ -180,7 +180,7 @@ priv fn audit_collection(inv: Inventory, mut maps: Vec<std.ReadMap>)
         defer std.ReadMap.close(move log)?
         validate_log(r.log, log.view_of(), true)?
     }
-    let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups)
+    let config = declaration(inv.text, inv.distance, inv.numeric, inv.groups, inv.columns)
     let rows: u64 = 0
     for e in inv.entries {
         let file = next_map(mut maps, mut at)
