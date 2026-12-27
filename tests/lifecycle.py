@@ -137,7 +137,7 @@ with tempfile.TemporaryDirectory() as tmp:
     reject("add", source, "one", 2)
     log.write_bytes(saved)
     saved = files[-1].read_bytes()
-    files[-1].write_bytes(saved[:200] + bytes([saved[200] ^ 1]) + saved[201:])
+    files[-1].write_bytes(saved[:232] + bytes([saved[232] ^ 1]) + saved[233:])
     assert b"section_checksum" in reject("audit")
     reject("merge")
     files[-1].write_bytes(saved)
@@ -207,7 +207,7 @@ with tempfile.TemporaryDirectory() as tmp:
     left.write_bytes(x)
     right.write_bytes(y)
     # A later length error precedes an earlier checksum error.
-    left.write_bytes(x[:200] + bytes([x[200] ^ 1]) + x[201:])
+    left.write_bytes(x[:232] + bytes([x[232] ^ 1]) + x[233:])
     right.write_bytes(y[:-1])
     assert b"artifact_size" in reject("audit")
     right.write_bytes(y)

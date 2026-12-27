@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert load(f"routing{i}", rows, decl) == 0
         assert (directory / "CURRENT").read_bytes()[:8] == b"SPHINV04"
         file = segment()
-        assert file.read_bytes()[:8] == b"SPHERE04"
+        assert file.read_bytes()[:8] == b"SPHERE14"
         queries = [dict(world, path=["a"], eq=x) for x in (5, 20, "5", None, True)]
         queries.extend([dict(world, path=["a.b"], eq=77), dict(world, path=["a", "b"], eq=12),
                         dict(world, path=["nested", "x"], eq=19), dict(world, path=["a"], eq=12)])
@@ -243,8 +243,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert load("badkey", [{"a": 1}, {"a": 2}], first, batch=1) == 0
     path = segment()
     data = bytearray(path.read_bytes())
-    sizes = struct.unpack_from("<11Q", data, 64)
-    start = 248 + sum((size + 7) // 8 * 8 for size in sizes[:7])
+    sizes = struct.unpack_from("<13Q", data, 64)
+    start = 280 + sum((size + 7) // 8 * 8 for size in sizes[:7])
     length, = struct.unpack_from("<Q", data, start)
     assert data[start+8] == 7 and data[start+7+length] == 0
     data[start+7+length] = 1

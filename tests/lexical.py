@@ -210,12 +210,12 @@ with tempfile.TemporaryDirectory() as work:
     db("merge")
     check(text("park", edits="exact", max_expansions=1), [2], 1, 1)
 
-    # The lexical data follows the first ten padded sections. Damage
+    # The lexical data follows the first twelve padded sections. Damage
     # a key while leaving its record and posting bounds in the file.
     path = artifact()
     data = path.read_bytes()
-    lengths = struct.unpack_from("<10Q", data, 64)
-    start = 248 + sum((n + 7) // 8 * 8 for n in lengths)
+    lengths = struct.unpack_from("<12Q", data, 64)
+    start = 280 + sum((n + 7) // 8 * 8 for n in lengths)
     assert data[start+12:start+16] == b"park"
     path.write_bytes(data[:start] + struct.pack("<Q", 4) + data[start+8:])
     db("query", request=text("park"), error="text_key")
@@ -247,8 +247,8 @@ with tempfile.TemporaryDirectory() as work:
     file = inv["entries"][0]["file"]
     path = directory / f"sphere.{inv['directory']}.{file['key']}"
     data = bytearray(path.read_bytes())
-    lengths = struct.unpack_from("<11Q", data, 64)
-    start = 248 + sum((n + 7) // 8 * 8 for n in lengths[:10])
+    lengths = struct.unpack_from("<13Q", data, 64)
+    start = 280 + sum((n + 7) // 8 * 8 for n in lengths[:12])
     data[start + 12] ^= 1
     path.write_bytes(data)
     db("merge", error="section_checksum")

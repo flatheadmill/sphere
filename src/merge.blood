@@ -179,26 +179,30 @@ priv fn merge_group(mut out: Column, parents: [Input], tables: [Table], id: u64)
     write_group(mut out, starts, count, merged_terms)?
 }
 
-// Reserve the two large payloads once. An input with a mask may
+// Reserve the large payloads once. An input with a mask may
 // have lost its largest feature, so count only the surviving bytes.
 priv fn reserve_payloads(mut b: Builder, maps: [std.ReadMap]) fails { Rejection } {
     let geometry: u64 = 0
+    let balls: u64 = 0
     let envelopes: u64 = 0
     for i in 0..(maps.len / 2) {
         let seg = member(maps, i)?
         let mask = mask_for(maps, i)
         if mask.len == 0 {
             geometry += seg.geometry.data.len
+            balls += seg.balls.data.len
             envelopes += seg.envelopes.data.len
         } else {
             for row in 0..seg.rows {
                 if masked(mask, row) { continue }
                 geometry += item(seg.geometry, row)?.len
+                balls += item(seg.balls, row)?.len
                 envelopes += item(seg.envelopes, row)?.len
             }
         }
     }
     b.geometry.data.reserve(geometry)
+    b.balls.data.reserve(balls)
     b.envelopes.data.reserve(envelopes)
 }
 
@@ -224,6 +228,8 @@ priv fn merged(maps: [std.ReadMap]) -> Builder fails { Rejection } {
             b.ordinals.push_u64_le(word(seg.ordinals, 8 * row))
             b.geometry.data.push_bytes(item(seg.geometry, row)?)
             finish(mut b.geometry)
+            b.balls.data.push_bytes(item(seg.balls, row)?)
+            finish(mut b.balls)
             b.envelopes.data.push_bytes(item(seg.envelopes, row)?)
             finish(mut b.envelopes)
         }

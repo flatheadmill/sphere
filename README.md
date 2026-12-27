@@ -18,6 +18,7 @@ blood check
 blood lint
 blood build --release -o sphere
 python3 tests/segment.py ./sphere
+python3 tests/balls.py ./sphere
 python3 tests/lifecycle.py ./sphere
 python3 tests/composition.py ./sphere
 python3 tests/join.py ./sphere
@@ -801,6 +802,18 @@ column endpoints on open. It checks individual slices on access. Audit checks
 section checksums, geometry, index order and expected cell and property
 assignments. Audit a new segment before relying on it. Do not modify a
 mapped file in place.
+
+Segment formats `SPHERE11` through `SPHERE15` include a private tree of
+bounding balls for each feature. Rebuild earlier experimental segments
+from source. A point has no edges and records a zero leaf count. Each
+line or ring supplies runs of up to sixteen consecutive edges. A ring's
+last edge ends at its first vertex. A run never joins two rings.
+
+The segment stores the leaf count and the binary tree in preorder.
+Each node holds a three-dimensional centre and a radius, all binary64.
+A parent encloses the arcs below it, not necessarily the balls around
+them. Audit checks the bound against the original edge ends. A merge
+copies each surviving tree unchanged, even when its row number changes.
 
 Use `verify` in place of `query` to check the spatial candidate set, property
 postings and combined result against a full scan for every request. This

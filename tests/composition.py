@@ -166,7 +166,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(b["entries"]) == 1
     before_damage = request("a", "b")
     for name, file, pos, error in (
-        ("section", b["entries"][0]["file"], 200, b"section_checksum"),
+        ("section", b["entries"][0]["file"], 232, b"section_checksum"),
         ("rejections", b["receipts"][0]["log"], 24, b"receipt_checksum"),
     ):
         path = artifact("b", b, file)

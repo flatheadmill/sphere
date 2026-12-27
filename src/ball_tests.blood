@@ -1,0 +1,53 @@
+namespace sphere
+
+test "a tree item has one leaf count and a whole number of subtrees" {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0)
+    assert tree_nodes(out.view_of(), 0)?.len == 0
+    out.put_u64_le(0, 3)
+    out.resize(8 + 5 * BALL_BYTES, 0)
+    assert tree_nodes(out.view_of(), 3)?.len == 5 * BALL_BYTES
+    for len in [0u64, 1, 7, 8, 40, 167] {
+        assert try {
+            let _ = tree_nodes(out.view_of()[0..len], 3)?
+            false
+        } catch { Rejection { .. } => true }
+    }
+    out.put_u64_le(0, std.u64.MAX)
+    assert try {
+        let _ = tree_nodes(out.view_of(), 3)?
+        false
+    } catch { Rejection { .. } => true }
+}
+
+test "a leaf includes the far end of a closing edge" {
+    let doc = std.json.Doc.parse(r#"{"type":"MultiPolygon","coordinates":[[[[0,0],[4,0],[4,1],[0,0]]]]}"#)?
+    let g = empty_geometry()
+    read_geometry(mut g, doc.root())?
+    let run = Run { start: 2, end: 3, last: 0 }
+    let out = std.bytes.Bytes.new()
+    write_node(mut out, g, [run])
+    let b = ball(out.view_of(), 0)
+    let a = g.vertices[2].p
+    let c = g.vertices[0].p
+    check_end(b, unit(add(a, c)))?
+    check_node(out.view_of(), root_node(1), g, [run])?
+    // A point ball at the start would miss the closing vertex.
+    out.put_u64_le(0, a.x.to_bits())
+    out.put_u64_le(8, a.y.to_bits())
+    out.put_u64_le(16, a.z.to_bits())
+    out.put_u64_le(24, 0)
+    assert try {
+        check_node(out.view_of(), root_node(1), g, [run])?
+        false
+    } catch { Rejection { .. } => true }
+    out.put_u64_le(24, 4.0f64.to_bits())
+    assert !convex(ball(out.view_of(), 0))
+}
+
+test "an uncertified box selects the anchor fallback" {
+    let g = empty_geometry()
+    for lon in [0.0f64, 120.0, -120.0] { g.vertices.push(position(lon, 0.0)?) }
+    let b = fit(g, [Run { start: 0, end: 2, last: 2 }])
+    assert equal(b.center, g.vertices[0].p)
+}

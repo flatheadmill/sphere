@@ -186,9 +186,9 @@ with tempfile.TemporaryDirectory() as tmp:
         counts([within(2, "deg", **args), within(0.01, **args)], [1, 0])
         for unit in ("m", "km", "ft"):
             db("join", request=within(0, unit, **args), error="distance_unconfigured")
-        old = "01" if config is None else "02"
-        assert (directory / "CURRENT").read_bytes()[:8] == ("SPHINV" + old).encode()
-        assert segment().read_bytes()[:8] == ("SPHERE" + old).encode()
+        suffix = "1" if config is None else "2"
+        assert (directory / "CURRENT").read_bytes()[:8] == ("SPHINV0" + suffix).encode()
+        assert segment().read_bytes()[:8] == ("SPHERE1" + suffix).encode()
 
     for name, config, answer in [("earth", earth, 0), ("mars", mars, 1),
                                  ("both", dict(earth, text=text), 0)]:
@@ -202,7 +202,7 @@ with tempfile.TemporaryDirectory() as tmp:
             inv, = db("inspect")
             assert inv["distance"] == config["distance"]
             assert (directory / "CURRENT").read_bytes()[:8] == b"SPHINV03"
-            assert segment().read_bytes()[:8] == b"SPHERE03"
+            assert segment().read_bytes()[:8] == b"SPHERE13"
             roles([1, 2, 3, 4, 5] if step == "split" else [1, 2, 4, 5])
             counts([within(x, u, **args) for x, u in [(100, "km"), (100000, "m"), (300000, "ft")]],
                    [answer] * 3)

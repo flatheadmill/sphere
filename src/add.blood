@@ -24,6 +24,7 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
     let keys: Vec<Vec<u8>> = []
     let doc = std.json.Doc.new()
     let g = empty_geometry()
+    let runs: Vec<Run> = []
     let row = base
     let counts: [u64; 4] = [0; 4]
     let errors = std.bytes.Bytes.new()
@@ -50,7 +51,7 @@ priv fn build_batch(input: [u8], start: u64, base: u64, limit: u64, budget: u64,
                 for key in keys { post(mut terms, key, id) }
                 for key in analyzed { post(mut lexical, key, id) }
                 post_geometry(mut cells, g, id, scheme)
-                append(mut b, row, doc.root(), g, mode)
+                append(mut b, row, doc.root(), g, mode, mut runs)
             }
             counts[g.kind.to_u64()] += 1
         } catch {
@@ -152,7 +153,7 @@ priv fn check_staged(dir: str, inv: Inventory, c: Checkpoint)
     for e in c.entries {
         let map = map_artifact(dir, inv.directory, e.file)?
         defer std.ReadMap.close(move map)?
-        let _ = open_entry(inv, e, map.view_of(), config, false)?
+        let _ = open_entry(inv, e, map.view_of(), config, true)?
     }
 }
 

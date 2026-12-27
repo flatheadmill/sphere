@@ -84,7 +84,7 @@ def storage():
     assert [x["properties"] for x in db("dump")] == valid
     assert (directory / "CURRENT").read_bytes()[:8] == b"SPHINV05"
     file = segment()
-    assert file.read_bytes()[:8] == b"SPHERE05"
+    assert file.read_bytes()[:8] == b"SPHERE15"
     run("audit", file)
     for cmd in ["query", "verify"]:
         for path in [["tags"], ["tags", "key"], ["data", "history", "year"]]:
@@ -136,8 +136,8 @@ def storage():
     load("damage", [dict(tags=[school]), {}, {}, {}], dict(groups=[tags]))
     file = segment()
     data = bytearray(file.read_bytes())
-    sizes = struct.unpack_from("<13Q", data, 64)
-    offset = 280 + sum((n + 7) // 8 * 8 for n in sizes[:12])
+    sizes = struct.unpack_from("<15Q", data, 64)
+    offset = 312 + sum((n + 7) // 8 * 8 for n in sizes[:14])
     assert struct.unpack_from("<4I", data, offset+16) == (0, 1, 1, 1)
     struct.pack_into("<I", data, offset+20, 2)
     file.write_bytes(data)

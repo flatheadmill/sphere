@@ -1,11 +1,11 @@
 namespace sphere
 
-// Eight lengths and eight checksums follow the fixed fields. A
-// configured segment adds the declaration and two lexical sections.
-// The last two sections, when present, hold the table of groups.
-priv const PLAIN_SECTIONS: u64 = 8
-priv const CONFIG_SECTIONS: u64 = 11
-priv const GROUP_SECTIONS: u64 = 13
+// The first ten sections include the offset and data columns for
+// the edge trees. Configured segments add the declaration, lexical
+// table and, when present, the table of groups.
+priv const PLAIN_SECTIONS: u64 = 10
+priv const CONFIG_SECTIONS: u64 = 13
+priv const GROUP_SECTIONS: u64 = 15
 
 priv fn header_len(n: u64) -> u64 { 64 + 16 * n + 8 }
 priv const PROJECTION: u64 = 1
@@ -29,6 +29,7 @@ priv fn finish(mut c: Column) {
 priv struct Builder {
     ordinals: std.bytes.Bytes
     geometry: Column
+    balls: Column
     envelopes: Column
     cells: std.bytes.Bytes
     terms: Column
@@ -40,6 +41,7 @@ priv fn builder() -> Builder {
     Builder {
         ordinals: std.bytes.Bytes.new()
         geometry: column()
+        balls: column()
         envelopes: column()
         cells: std.bytes.Bytes.new()
         terms: column()
@@ -48,10 +50,14 @@ priv fn builder() -> Builder {
     }
 }
 
-priv fn append(mut b: Builder, ordinal: u64, root: std.json.DocNode, g: Geometry, mode: u8) {
+priv fn append(mut b: Builder, ordinal: u64, root: std.json.DocNode, g: Geometry,
+    mode: u8, mut runs: Vec<Run>) {
     b.ordinals.push_u64_le(ordinal)
     encode_geometry(mut b.geometry.data, g, mode)
     finish(mut b.geometry)
+    edge_runs(mut runs, g, g.vertices.len())
+    write_tree(mut b.balls.data, g, runs.view_of())
+    finish(mut b.balls)
     envelope(mut b.envelopes.data, root)
     finish(mut b.envelopes)
 }
@@ -60,11 +66,12 @@ priv fn padding(n: u64) -> u64 {
     (8 - n % 8) % 8
 }
 
-priv fn columns(b: Builder, config: [u8]) -> [[u8]; 13] from { b, config } {
+priv fn columns(b: Builder, config: [u8]) -> [[u8]; 15] from { b, config } {
     [
         b.ordinals.view_of(), b.geometry.offsets.view_of(), b.envelopes.offsets.view_of(),
         b.geometry.data.view_of(), b.envelopes.data.view_of(), b.cells.view_of(),
-        b.terms.offsets.view_of(), b.terms.data.view_of(), config,
+        b.terms.offsets.view_of(), b.terms.data.view_of(),
+        b.balls.offsets.view_of(), b.balls.data.view_of(), config,
         b.lexical.offsets.view_of(), b.lexical.data.view_of(),
         b.groups.offsets.view_of(), b.groups.data.view_of()
     ]
@@ -76,11 +83,11 @@ priv fn header(sections: [[u8]], records: u64, scheme: u64, version: u8) -> std.
     for s in sections { len += s.len + padding(s.len) }
     let out = std.bytes.Bytes.with_capacity(size)
     out.push_str(match version {
-        1 => "SPHERE01"
-        2 => "SPHERE02"
-        3 => "SPHERE03"
-        4 => "SPHERE04"
-        _ => "SPHERE05"
+        1 => "SPHERE11"
+        2 => "SPHERE12"
+        3 => "SPHERE13"
+        4 => "SPHERE14"
+        _ => "SPHERE15"
     })
     out.push_u64_le(len)
     out.push_u64_le(PROJECTION)
@@ -127,6 +134,7 @@ priv struct Segment {
     scheme: u64
     ordinals: [u8]
     geometry: Table
+    balls: Table
     envelopes: Table
     cells: [u8]
     terms: Table
@@ -160,11 +168,11 @@ priv fn item(t: Table, row: u64) -> [u8] from { t } fails { Rejection } {
 priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { Rejection } {
     if data.len < 8 { fail reject("segment_header") }
     let magic = data[0..8]
-    let version: u8 = if std.bytes.cmp(magic, "SPHERE01") == .Equal { 1 }
-        else if std.bytes.cmp(magic, "SPHERE02") == .Equal { 2 }
-        else if std.bytes.cmp(magic, "SPHERE03") == .Equal { 3 }
-        else if std.bytes.cmp(magic, "SPHERE04") == .Equal { 4 }
-        else if std.bytes.cmp(magic, "SPHERE05") == .Equal { 5 }
+    let version: u8 = if std.bytes.cmp(magic, "SPHERE11") == .Equal { 1 }
+        else if std.bytes.cmp(magic, "SPHERE12") == .Equal { 2 }
+        else if std.bytes.cmp(magic, "SPHERE13") == .Equal { 3 }
+        else if std.bytes.cmp(magic, "SPHERE14") == .Equal { 4 }
+        else if std.bytes.cmp(magic, "SPHERE15") == .Equal { 5 }
         else { fail reject("segment_header") }
     let n = section_count(version)
     let size = header_len(n)
@@ -178,14 +186,14 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
     let terms = word(data, 40)
     let scheme = word(data, 48)
     if rows > 0xffffffff || rows > records || scheme > 2 { fail reject("segment_counts") }
-    let sections: [[u8]; 13] = [data[0..0]; 13]
+    let sections: [[u8]; 15] = [data[0..0]; 15]
     let at = size
     for i in 0..n {
         let len = word(data, 64 + 8 * i)
         if len > data.len - at { fail reject("section_size") }
         sections[i] = data[at..at + len]
-        if (audit || i == 8) && word(data, 64 + (n + i) * 8) != std.hash.xxh64(sections[i], 0) {
-            if i == 8 { fail reject("segment_config") }
+        if (audit || i == 10) && word(data, 64 + (n + i) * 8) != std.hash.xxh64(sections[i], 0) {
+            if i == 10 { fail reject("segment_config") }
             fail reject("section_checksum")
         }
         at += len
@@ -197,27 +205,29 @@ priv fn open_segment(data: [u8], audit: bool) -> Segment from { data } fails { R
     }
     let exact = table(terms, sections[6], sections[7])?
     let lexical = if n >= CONFIG_SECTIONS {
-        if sections[8].len == 0 || sections[9].len < 8 { fail reject("lexical_sections") }
-        table(sections[9].len / 8 - 1, sections[9], sections[10])?
+        if sections[10].len == 0 || sections[11].len < 8 { fail reject("lexical_sections") }
+        table(sections[11].len / 8 - 1, sections[11], sections[12])?
     } else {
         table(0, sections[6][0..8], data[0..0])?
     }
     let groups = if n == GROUP_SECTIONS {
-        if sections[11].len < 16 { fail reject("group_sections") }
-        let count = sections[11].len / 8 - 1
-        let t = table(count, sections[11], sections[12])?
+        if sections[13].len < 16 { fail reject("group_sections") }
+        let count = sections[13].len / 8 - 1
+        let t = table(count, sections[13], sections[14])?
         for id in 0..count { let _ = read_group(t, id, rows)? }
         t
     } else {
         table(0, sections[6][0..8], data[0..0])?
     }
-    Segment {
+    let seg = Segment {
         rows, records, scheme, ordinals: sections[0],
         geometry: table(rows, sections[1], sections[3])?,
         envelopes: table(rows, sections[2], sections[4])?,
-        cells: sections[5],
-        terms: exact, lexical, groups, version, config: sections[8], stamp: word(data, size - 8)
+        cells: sections[5], balls: table(rows, sections[8], sections[9])?,
+        terms: exact, lexical, groups, version, config: sections[10], stamp: word(data, size - 8)
     }
+    if audit { check_trees(seg)? }
+    seg
 }
 
 test "open checks the directory before exposing records" {
@@ -271,6 +281,7 @@ priv fn read_envelope(mut doc: std.json.Doc, env: [u8]) fails { Rejection } {
 }
 
 priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+    let runs: Vec<Run> = []
     let prev: u64 = 0
     let expected: u64 = 0
     let actual = if dump { 0u64 } else { audit_terms(seg.terms, seg.rows)? }
@@ -314,6 +325,11 @@ priv fn walk(seg: Segment, dump: bool, mask: [u8]) needs { std.sys.Stdio } fails
             out.push_byte('\n')
         } else {
             topology(g)?
+            edge_runs(mut runs, g, g.vertices.len())
+            let nodes = tree_nodes(item(seg.balls, row)?, runs.len())?
+            if runs.len() > 0 {
+                check_node(nodes, root_node(runs.len()), g, runs.view_of())?
+            }
             property_keys(mut keys, doc.root(), fields)?
             terms += audit_keys(seg.terms, mut keys, row)?
             if groups is .Some(list) {

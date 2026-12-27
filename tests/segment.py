@@ -106,7 +106,7 @@ def exercise(folder):
     segment.write_bytes(buf[:-1])
     run("inspect", segment, ok=False)
     bad = bytearray(buf)
-    offset = 200 + struct.unpack_from("<Q", buf, 64)[0] + 8
+    offset = 232 + struct.unpack_from("<Q", buf, 64)[0] + 8
     struct.pack_into("<Q", bad, offset, 2**64 - 1)
     segment.write_bytes(bad)
     run("inspect", segment)

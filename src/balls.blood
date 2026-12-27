@@ -1,0 +1,164 @@
+namespace sphere
+
+priv const RUN_EDGES: u64 = 16
+priv const BALL_BYTES: u64 = 32
+
+// Edge i starts at vertex i. The last edge of a ring ends at its
+// first vertex, not at the first vertex of the next ring.
+@derive(Copy)
+priv struct Run {
+    start: u64
+    end: u64
+    last: u64
+}
+
+priv fn divide_chain(mut runs: Vec<Run>, start: u64, end: u64, last: u64) {
+    let i = start
+    while i < end {
+        let j = if i + RUN_EDGES < end { i + RUN_EDGES } else { end }
+        runs.push(Run { start: i, end: j, last: if j == end { last } else { j } })
+        i = j
+    }
+}
+
+priv fn edge_runs(mut runs: Vec<Run>, g: Geometry, count: u64) {
+    runs.clear()
+    if g.kind == LINE {
+        divide_chain(mut runs, 0, count - 1, count - 1)
+    } else {
+        for r in g.rings { divide_chain(mut runs, r.start, r.end, r.start) }
+    }
+}
+
+@derive(Copy)
+priv struct Node {
+    index: u64
+    first: u64
+    count: u64
+}
+
+priv fn root_node(count: u64) -> Node {
+    Node { index: 0, first: 0, count }
+}
+
+// In preorder the left child follows its parent. Its k leaves
+// occupy 2k - 1 records, including all their common ancestors.
+priv fn children(n: Node) -> (Node, Node) {
+    let k = n.count / 2
+    (
+        Node { index: n.index + 1, first: n.first, count: k },
+        Node { index: n.index + 2 * k, first: n.first + k, count: n.count - k }
+    )
+}
+
+@derive(Copy)
+priv struct Ball {
+    center: V
+    radius: f64
+}
+
+// For a unit point x, membership means 2 x.c >= 1 + c.c - r*r.
+// A positive right side cuts out a cap smaller than a hemisphere.
+// Such a cap contains the whole minor arc between any two members.
+priv fn convex(b: Ball) -> bool {
+    let size = dot(b.center, b.center)
+    size.is_finite() && size <= 3.0 && b.radius >= 0.0 &&
+        b.radius * b.radius + PAD < 1.0 + size
+}
+
+priv fn fit(g: Geometry, runs: [Run]) -> Ball {
+    let lo = g.vertices[runs[0].start].p
+    let hi = lo
+    for run in runs {
+        for i in run.start..(run.end + 1) {
+            let v = g.vertices[if i == run.end { run.last } else { i }].p
+            lo = V { x: lo.x.min(v.x), y: lo.y.min(v.y), z: lo.z.min(v.z) }
+            hi = V { x: hi.x.max(v.x), y: hi.y.max(v.y), z: hi.z.max(v.z) }
+        }
+    }
+    let center = scale(add(lo, hi), 0.5)
+    let far: f64 = 0.0
+    for run in runs {
+        for i in run.start..(run.end + 1) {
+            let p = g.vertices[if i == run.end { run.last } else { i }].p
+            let d = sub(p, center)
+            far = far.max(dot(d, d))
+        }
+    }
+    let b = Ball { center, radius: far.sqrt() + PAD }
+    if convex(b) { return b }
+    // Admission puts every vertex within one chord unit of the anchor.
+    Ball { center: g.vertices[0].p, radius: 1.0 + PAD }
+}
+
+priv fn write_node(mut out: std.bytes.Bytes, g: Geometry, runs: [Run]) {
+    let b = fit(g, runs)
+    out.push_u64_le(b.center.x.to_bits())
+    out.push_u64_le(b.center.y.to_bits())
+    out.push_u64_le(b.center.z.to_bits())
+    out.push_u64_le(b.radius.to_bits())
+    if runs.len > 1 {
+        let k = runs.len / 2
+        write_node(mut out, g, runs[0..k])
+        write_node(mut out, g, runs[k..runs.len])
+    }
+}
+
+priv fn write_tree(mut out: std.bytes.Bytes, g: Geometry, runs: [Run]) {
+    out.push_u64_le(runs.len)
+    if runs.len > 0 { write_node(mut out, g, runs) }
+}
+
+// Derive the leaf count from the geometry before trusting the item.
+// The count is bounded by the number of vertices, a 32-bit field.
+priv fn tree_nodes(data: [u8], leaves: u64) -> [u8] from { data } fails { Rejection } {
+    let count = if leaves == 0 { 0u64 } else { 2 * leaves - 1 }
+    if data.len != 8 + count * BALL_BYTES || word(data, 0) != leaves {
+        fail reject("ball_count")
+    }
+    data[8..data.len]
+}
+
+priv fn ball(nodes: [u8], index: u64) -> Ball {
+    let at = index * BALL_BYTES
+    let center = V { x: real(nodes, at), y: real(nodes, at + 8), z: real(nodes, at + 16) }
+    Ball { center, radius: real(nodes, at + 24) }
+}
+
+priv fn check_end(b: Ball, p: V) fails { Rejection } {
+    let d = sub(p, b.center)
+    if dot(d, d) > b.radius * b.radius { fail reject("ball_coverage") }
+}
+
+// Check each node against the original edges. A parent need not
+// enclose portions of its child balls which contain no geometry.
+priv fn check_node(nodes: [u8], n: Node, g: Geometry, runs: [Run]) fails { Rejection } {
+    let b = ball(nodes, n.index)
+    if !convex(b) { fail reject("ball_cap") }
+    for k in n.first..(n.first + n.count) {
+        let run = runs[k]
+        for i in run.start..run.end { check_end(b, g.vertices[i].p)? }
+        check_end(b, g.vertices[run.last].p)?
+    }
+    if n.count > 1 {
+        let (left, right) = children(n)
+        check_node(nodes, left, g, runs)?
+        check_node(nodes, right, g, runs)?
+    }
+}
+
+// A merge, composition or resumed add checks the structure without
+// projecting the vertices. A full audit also checks their coverage.
+priv fn check_trees(seg: Segment) fails { Rejection } {
+    let g = empty_geometry()
+    for row in 0..seg.rows {
+        let (count, _) = geometry_header(mut g, item(seg.geometry, row)?)?
+        let leaves: u64 = 0
+        if g.kind == LINE { leaves = (count - 2) / RUN_EDGES + 1 }
+        for r in g.rings { leaves += (r.end - r.start - 1) / RUN_EDGES + 1 }
+        let nodes = tree_nodes(item(seg.balls, row)?, leaves)?
+        for i in 0..(nodes.len / BALL_BYTES) {
+            if !convex(ball(nodes, i)) { fail reject("ball_cap") }
+        }
+    }
+}

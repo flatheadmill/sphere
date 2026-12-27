@@ -52,7 +52,7 @@ priv fn real(data: [u8], at: u64) -> f64 {
     std.f64.from_bits(std.bytes.load_u64_le(data, at))
 }
 
-priv fn decode_geometry(mut g: Geometry, data: [u8], audit: bool) fails { Rejection } {
+priv fn geometry_header(mut g: Geometry, data: [u8]) -> (u64, u64) fails { Rejection } {
     if data.len < 10 { fail reject("short_geometry") }
     g.vertices.clear()
     g.rings.clear()
@@ -81,6 +81,13 @@ priv fn decode_geometry(mut g: Geometry, data: [u8], audit: bool) fails { Reject
         start = end
     }
     if nr > 0 && start != count { fail reject("ring_offsets") }
+    (count, stride)
+}
+
+priv fn decode_geometry(mut g: Geometry, data: [u8], audit: bool) fails { Rejection } {
+    let (count, stride) = geometry_header(mut g, data)?
+    let tag = data[1]
+    let nr = g.rings.len()
     for i in 0..count {
         let at = 10 + 4 * nr + i * stride
         if tag == E7 {
