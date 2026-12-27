@@ -158,6 +158,17 @@ def check_joins(q, selected, bound, fuzzy):
         assert same["total"] == len(at_corner) - 1
         assert same["left_intersects"]["matches"] == len(at_corner)
         assert "right_intersects" not in same
+
+        # Explicit sides give both orders, but still exclude the same row.
+        visible = dict(path=["visible"], eq=True)
+        both, left, right = db("join", req=[
+            join(corner, right=corner),
+            join(visible, right=start, result="left"),
+            join(start, right=visible, result="right")])
+        assert [(p["left"]["ordinal"], p["right"]["ordinal"])
+                for p in both["matches"]] == [(a, b) for a in at_corner for b in at_corner if a != b]
+        assert ordinals(left) == ordinals(right) == [10]
+
         assert ordinals(combined) == selected
         assert "left_intersects" not in combined
         for key, value in fuzzy["intersects"].items():
