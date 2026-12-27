@@ -145,7 +145,6 @@ priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, qu
     }
     let window: Window = .All
     if n.get("intersects") is .Some(geometry) {
-        if !query { fail reject("condition") }
         if n.get("center") is .Some(_) || n.get("radians") is .Some(_) {
             fail reject("spatial_condition")
         }
@@ -477,7 +476,7 @@ priv fn write_selection_stats(mut out: std.bytes.Bytes, stats: SelectionStats, p
         out.push_str(std.json.encode(stats.scopes))
     }
     if stats.literal is .Some(s) {
-        out.push_str(",\"intersects\":")
+        out.push_str(",\"${prefix}intersects\":")
         out.push_str(std.json.encode(s))
     } else if prefix == "" && !stats.single_range && stats.text is .None {
         out.push_str(",\"geometry_decodes\":")

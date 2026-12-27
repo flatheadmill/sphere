@@ -125,6 +125,50 @@ def check(deleted):
     short = dict(text, max_expansions=2, max_candidates=1)
     db("query", req=dict(q, text=short), error="text_expansions")
     db("query", req=dict(q, text=short, intersects=point(100, -70)), error="text_expansions")
+    check_joins(q, selected, bound, fuzzy)
+
+
+def check_joins(q, selected, bound, fuzzy):
+    # The road starts outside the drawing. The two supplied points
+    # select the road and the drawing at different places.
+    start = dict(intersects=point(-1, 1))
+    corner = dict(intersects=point(2, 2))
+    drawing = dict(path=["kind"], eq="drawing")
+    near = dict(relation="within", distance=dict(value=1.5, unit="deg"))
+    touch = dict(relation="intersects")
+    at_corner = [n for n in selected if n == 2] + [10]
+    for drive in ("left", "right"):
+        def join(left, relation=touch, **options):
+            return dict(relation, drive=drive, left=left, **options)
+
+        crossing, nearby, same, combined = db("join", req=[
+            join(start, right=corner), join(corner, near, right=start),
+            join(corner), join(drawing, right=q, result="right")])
+        assert [(p["left"]["ordinal"], p["right"]["ordinal"])
+                for p in crossing["matches"]] == [(9, 10)]
+        assert crossing["left_intersects"]["matches"] == 1
+        assert crossing["right_intersects"]["matches"] == len(at_corner)
+        assert "intersects" not in crossing
+        assert [(p["left"]["ordinal"], p["right"]["ordinal"])
+                for p in nearby["matches"]] == [(n, 9) for n in at_corner]
+        assert nearby["left_intersects"]["matches"] == len(at_corner)
+        assert nearby["right_intersects"]["matches"] == 1
+        assert [(p["left"]["ordinal"], p["right"]["ordinal"])
+                for p in same["matches"]] == [(n, 10) for n in at_corner if n != 10]
+        assert same["total"] == len(at_corner) - 1
+        assert same["left_intersects"]["matches"] == len(at_corner)
+        assert "right_intersects" not in same
+        assert ordinals(combined) == selected
+        assert "left_intersects" not in combined
+        for key, value in fuzzy["intersects"].items():
+            if not key.endswith("_ns"):
+                assert combined["right_intersects"][key] == value
+        assert combined["right_text"]["candidates"] == bound
+
+        short = dict(q, text=dict(q["text"], max_candidates=bound-1))
+        none = dict(intersects=point(100, -70))
+        db("join", req=join(none, right=short, limit=0), error="text_candidates")
+        db("join", req=join(short, right=none), error="text_candidates")
 
 
 def invalid():
@@ -138,11 +182,20 @@ def invalid():
         (area([[0, 0], [2, 2], [0, 2], [2, 0], [0, 0]]), "self_intersection"),
     ]:
         db("query", req=dict(intersects=geometry, limit=0), error=reason)
+        db("join", req=dict(left=filtered, right=dict(intersects=geometry),
+                            relation="intersects"), error=reason)
     db("query", req=b'{"intersects":{"type":"Point","coordinates":[],"coordinates":[0,0]}}',
        error="duplicate_key")
     for cap in [dict(center=[0, 0]), dict(radians=1), dict(center=[0, 0], radians=1)]:
         db("query", req=dict(cap, intersects=region), error="spatial_condition")
-    db("join", req=dict(left=filtered, relation="intersects"), error="condition")
+        db("join", req=dict(left=dict(filtered, **cap), relation="intersects"),
+           error="spatial_condition")
+    for option in (dict(limit=1), dict(features=True)):
+        db("join", req=dict(left=dict(filtered, **option), relation="intersects"), error="condition")
+    db("join", req=dict(left=dict(center=[0, 0], radians=1), relation="intersects"),
+       error="condition")
+    db("join", req=b'{"relation":"intersects","left":{"intersects":null,"intersects":null}}',
+       error="duplicate_key")
 
 
 with tempfile.TemporaryDirectory() as temp:

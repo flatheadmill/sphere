@@ -436,7 +436,8 @@ of the same geometry matches. Touching at a single point counts.
 
 Use the intersection test alone or with property or text conditions.
 It takes the place of the cap, so omit both `center` and `radians`.
-It is not available on either side of a join or in single segment queries.
+It can also select either side of a directory join. It is not available
+in single segment queries.
 
 The search can read a small set of selected geometries directly.
 Otherwise it searches the anchor index and tests the row number in
@@ -519,9 +520,34 @@ the angle suggested by the input degrees.
 
 Supply an object or an array of objects. Each request needs `relation` and
 `left`. Each side accepts exact conditions, text, numeric ranges,
-group tests or a combination of these. Neither side takes a cap or
-a limit. The join applies its limit to the output, not the inputs.
+group tests, `intersects` or a combination of these. Neither side takes a
+cap, a limit or a request for Features. The join applies its limit to
+the output, not the inputs.
 A row never matches itself. Distinct rows may have the same `id`.
+
+For example, find roads through a supplied point that meet a park.
+The road may meet the park anywhere along its length. The park need
+not contain the point.
+
+```sh
+./sphere db places join <<'EOF'
+{
+  "relation": "intersects",
+  "left": {
+    "path": ["kind"], "eq": "road",
+    "intersects": {"type": "Point", "coordinates": [-103.25, 44.08]}
+  },
+  "right": {"path": ["kind"], "eq": "park"}
+}
+EOF
+```
+
+The supplied geometry selects complete features before the text
+candidate limit on that side applies. A `within` distance applies only
+to the stored pair. It does not enlarge either selection. The response
+reports the work of each supplied geometry under `left_intersects` or
+`right_intersects`. A self join selects once and reports only the left
+selection.
 
 * With both conditions, each pair has a `left` and a `right` match in the
   requested roles. If both rows satisfy both conditions, both orders count.
