@@ -83,7 +83,7 @@ test "subtracting two chords can admit an anchor outside the distance" {
 // The line runs east from zero. A small polygon just west of zero
 // keeps the cell open. Another polygon ten degrees east contains the
 // centre of a valid but loose ball, not the line it encloses.
-test "a stored ball can be centred outside the retained query" {
+test "the centre of a loose ball can lie across a discarded boundary" {
     let doc = std.json.Doc.parse(r#"{"type":"LineString","coordinates":[[0,0],[0.01,0]]}"#)?
     let literal = std.json.Doc.parse(r#"{"type":"MultiPolygon","coordinates":[[[[-0.006,-0.001],[-0.004,-0.001],[-0.004,0.001],[-0.006,0.001],[-0.006,-0.001]]],[[[9.9,-0.1],[10.1,-0.1],[10.1,0.1],[9.9,0.1],[9.9,-0.1]]]]}"#)?
     let q = band(literal.root(), angular_threshold(0.0))?
@@ -112,4 +112,11 @@ test "a stored ball can be centred outside the retained query" {
     let hits = band_search(seg, q, [], bits(0), mut stats)?
     assert stats.rim == 9
     assert count_rows(hits) == 0
+
+    // The near side of this polygon is also west of zero. Its
+    // opposite side separates the line from the ball centre.
+    let enclosing = std.json.Doc.parse(r#"{"type":"MultiPolygon","coordinates":[[[[-0.0015,-0.072],[0.1,-0.072],[0.1,0.072],[-0.0015,0.072],[-0.0015,-0.072]]]]}"#)?
+    let around = band(enclosing.root(), angular_threshold(0.0))?
+    let inside = band_search(seg, around, [], bits(0), mut stats)?
+    assert count_rows(inside) == 9
 }
