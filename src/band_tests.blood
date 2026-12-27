@@ -1,0 +1,64 @@
+namespace sphere
+
+// Compare every result bit with a calculation over complete geometries.
+// Include an edge across the date line and a shell with a hole and an
+// island. The long line ends with a run of one edge.
+test "anchor ranges and borrowed runs agree with the full product" {
+    let inputs = [
+        r#"{"type":"Point","coordinates":[1,1]}"#,
+        r#"{"type":"Point","coordinates":[2,2]}"#,
+        r#"{"type":"Point","coordinates":[3,3]}"#,
+        r#"{"type":"Point","coordinates":[4,4]}"#,
+        r#"{"type":"Point","coordinates":[0,0]}"#,
+        r#"{"type":"Point","coordinates":[180,0]}"#,
+        r#"{"type":"Point","coordinates":[44.99,0]}"#,
+        r#"{"type":"Point","coordinates":[45.01,0]}"#,
+        r#"{"type":"Point","coordinates":[0,90]}"#,
+        r#"{"type":"LineString","coordinates":[[179,0],[-179,0]]}"#,
+        r#"{"type":"LineString","coordinates":[[-1,2],[9,2]]}"#,
+        r#"{"type":"LineString","coordinates":[[44,1],[46,-1]]}"#,
+        r#"{"type":"LineString","coordinates":[[2,2],[2.5,2.5]]}"#,
+        r#"{"type":"LineString","coordinates":[[0,-1],[1,-1],[2,-1],[3,-1],[4,-1],[5,-1],[6,-1],[7,-1],[8,-1],[9,-1],[10,-1],[11,-1],[12,-1],[13,-1],[14,-1],[15,-1],[16,-1],[16,9]]}"#,
+        r#"{"type":"MultiPolygon","coordinates":[[[[0,0],[8,0],[8,8],[0,8],[0,0]],[[1,1],[1,6],[6,6],[6,1],[1,1]]],[[[3,3],[5,3],[5,5],[3,5],[3,3]]]]}"#,
+        r#"{"type":"MultiPolygon","coordinates":[[[[15,7],[17,7],[17,10],[15,10],[15,7]]],[[[2,2],[3,2],[3,3],[2,3],[2,2]]]]}"#
+    ]
+    for mode in [PLAIN, E7, XYZ] {
+        let b = builder()
+        let cells: Vec<Posting> = []
+        let runs: Vec<Run> = []
+        let stored = shape()
+        let row: u64 = 0
+        for json in inputs {
+            let doc = std.json.Doc.parse(json)?
+            read_geometry(mut stored.geometry, doc.root())?
+            topology(stored.geometry)?
+            post_geometry(mut cells, stored.geometry, row.to_u32(), ANCHOR)
+            append(mut b, row + 1, doc.root(), stored.geometry, mode, mut runs)
+            row += 1
+        }
+        write_cells(mut b.cells, mut cells)
+        let data = assemble(b, row, ANCHOR, [], 1)
+        let seg = open_segment(data.view_of(), true)?
+        for json in inputs {
+            let doc = std.json.Doc.parse(json)?
+            for angle in [0.0f64, 1e-18, 0.01, 0.2, PI * 0.5, PI] {
+                let d = angular_threshold(angle)
+                let q = band(doc.root(), d)?
+                let stats: BandStats = std.Default.default()
+                let hits = band_search(seg, q, mut stats)?
+                assert stats.bulk + stats.rejected + stats.rim == row
+                let a = Span { start: 0, end: q.literal.ends.len() }
+                for i in 0..row {
+                    decode_shape(mut stored, seg, i)?
+                    let part = Span { start: 0, end: stored.ends.len() }
+                    let j: JoinStats = std.Default.default()
+                    let expected = intersects(q.literal, stored, mut j.edge_pairs) ||
+                        (angle > 0.0 && (near_vertices(q.literal, a, stored, part, d, mut j) ||
+                            near_arcs(q.literal, a, stored, part, d, mut j) ||
+                            near_arcs(stored, part, q.literal, a, d, mut j)))
+                    assert has(hits, i) == expected
+                }
+            }
+        }
+    }
+}

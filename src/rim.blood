@@ -1,0 +1,192 @@
+namespace sphere
+
+priv struct Rim {
+    header: Geometry
+    runs: Vec<Run>
+    part: Shape
+    loaded: u64
+}
+
+priv fn rim() -> Rim {
+    Rim { header: empty_geometry(), runs: [], part: shape(), loaded: std.u64.MAX }
+}
+
+// Include both ends of the run. Adjacent leaves may then test their
+// common endpoint twice, but neither needs to read the other leaf.
+priv fn load_part(g: GeometryView, mut s: Rim, i: u64, mut stats: BandStats) fails { Rejection } {
+    if s.loaded == i { return }
+    let r = s.runs[i]
+    s.part.geometry.vertices.clear()
+    s.part.ends.clear()
+    for j in r.start..r.end {
+        s.part.geometry.vertices.push(vertex(g, j)?)
+        s.part.ends.push(j - r.start + 1)
+    }
+    s.part.geometry.vertices.push(vertex(g, r.last)?)
+    stats.exact.vertices += r.end - r.start + 1
+    s.loaded = i
+}
+
+priv struct Ray {
+    p: V
+    vertical: V
+    horizontal: V
+}
+
+// In the chart, the signs of the two plane equations give the
+// ordinate and abscissa relative to p. A ball above, below or to
+// the left of the ray contributes neither a crossing nor a contact.
+priv fn ray_visit(g: GeometryView, nodes: [u8], n: Node, ray: Ray, mut s: Rim,
+    mut parity: bool, mut stats: BandStats) -> bool fails { Rejection } {
+    stats.ray_nodes += 1
+    let u = ball(nodes, n.index)
+    let c = chart(s.part.axis, u.center)
+    if dot(c, ray.vertical).abs() > u.radius + PAD ||
+        dot(c, ray.horizontal) < -u.radius - PAD { return false }
+    if n.count > 1 {
+        let (l, r) = children(n)
+        if ray_visit(g, nodes, l, ray, mut s, mut parity, mut stats)? { return true }
+        return ray_visit(g, nodes, r, ray, mut s, mut parity, mut stats)?
+    }
+    load_part(g, mut s, n.first, mut stats)?
+    let p = ray.p
+    let a = chart(s.part.axis, s.part.geometry.vertices[0].p)
+    let h = dy(a, p)
+    for i in 1..s.part.geometry.vertices.len() {
+        let b = chart(s.part.axis, s.part.geometry.vertices[i].p)
+        let k = dy(b, p)
+        if h == 0.0 && dx(a, p) == 0.0 { return true }
+        if (h > 0.0) != (k > 0.0) {
+            let d = side(a, b, p)
+            if d == 0.0 { return true }
+            if (d > 0.0) == (k > 0.0) { parity = !parity }
+        } else if h == 0.0 && k == 0.0 && between(a, b, p) { return true }
+        a = b
+        h = k
+    }
+    false
+}
+
+priv fn locate_sample(g: GeometryView, nodes: [u8], x: V, mut s: Rim, mut stats: BandStats)
+    -> bool fails { Rejection } {
+    let b = ball(nodes, 0)
+    if beyond(b.center, x, b.radius) { return false }
+    let p = chart(s.part.axis, x)
+    if outside_chart(p) { return false }
+    stats.reverse += 1
+    let ray = Ray {
+        p
+        vertical: unit(V { x: 0.0, y: p.z, z: -p.y })
+        horizontal: unit(V { x: p.z, y: 0.0, z: -p.x })
+    }
+    let parity = false
+    if ray_visit(g, nodes, root_node(s.runs.len()), ray, mut s, mut parity, mut stats)? {
+        return true
+    }
+    parity
+}
+
+priv fn edge_visit(q: Band, x: Node, g: GeometryView, nodes: [u8], y: Node,
+    mut s: Rim, mut stats: BandStats) -> bool fails { Rejection } {
+    let a = node_ball(q.literal, q.nodes.view_of(), x)
+    let b = ball(nodes, y.index)
+    stats.exact.ball_pairs += 1
+    if beyond(a.center, b.center, a.radius + b.radius + q.distance.chord) {
+        stats.exact.ball_rejects += 1
+        return false
+    }
+    if x.count > 1 && (y.count == 1 || a.radius >= b.radius) {
+        let (l, r) = children(x)
+        if edge_visit(q, l, g, nodes, y, mut s, mut stats)? { return true }
+        return edge_visit(q, r, g, nodes, y, mut s, mut stats)?
+    }
+    if y.count > 1 {
+        let (l, r) = children(y)
+        if edge_visit(q, x, g, nodes, l, mut s, mut stats)? { return true }
+        return edge_visit(q, x, g, nodes, r, mut s, mut stats)?
+    }
+    stats.exact.leaf_pairs += 1
+    load_part(g, mut s, y.first, mut stats)?
+    let left = span(q.literal, x)
+    let right = Span { start: 0, end: s.part.ends.len() }
+    if !beyond(a.center, b.center, a.radius + b.radius) {
+        if x.count == 0 {
+            if contains_point(s.part, a.center) { return true }
+        } else if crossing(q.literal, left, s.part, right, mut stats.exact.edge_pairs) {
+            return true
+        }
+    }
+    if q.distance.radians == 0.0 { return false }
+    near_vertices(q.literal, left, s.part, right, q.distance, mut stats.exact) ||
+        (q.distance.radians < PI * 0.5 &&
+            (near_arcs(q.literal, left, s.part, right, q.distance, mut stats.exact) ||
+            near_arcs(s.part, right, q.literal, left, q.distance, mut stats.exact)))
+}
+
+priv fn rim_hit(seg: Segment, row: u64, q: Band, mut s: Rim, mut stats: BandStats)
+    -> bool fails { Rejection } {
+    stats.rim += 1
+    let data = item(seg.balls, row)?
+    if data.len < 8 { fail reject("ball_count") }
+    let count = word(data, 0)
+    if count > 0xffffffff { fail reject("ball_count") }
+    let nodes = tree_nodes(data, count)?
+    if count != 0 {
+        let u = ball(nodes, 0)
+        let len = dot(u.center, u.center).sqrt()
+        let center = scale(u.center, 1.0 / len)
+        let radius = u.radius + (len - 1.0).abs() + PAD
+        match decide(q, center, radius, radius, mut stats) {
+            .Near => { stats.root_hits += 1; return true }
+            .Clear => { stats.exact.root_rejects += 1; return false }
+            .Open => {}
+        }
+    }
+    stats.headers += 1
+    let g = geometry_view(item(seg.geometry, row)?)?
+    let first = vertex(g, 0)?
+    let p = first.p
+    stats.exact.vertices += 1
+    if q.literal.geometry.kind == AREA && in_literal(q, p) {
+        stats.samples += 1
+        return true
+    }
+    let x = root_node(q.literal.runs.len())
+    if g.kind == POINT {
+        if q.literal.geometry.kind != AREA && contains_point(q.literal, p) { return true }
+        if q.distance.radians == 0.0 { return false }
+        s.part.geometry.vertices.clear()
+        s.part.geometry.vertices.push(first)
+        s.part.ends.clear()
+        s.part.geometry.kind = POINT
+        let y = root_node(0)
+        let an = q.nodes.view_of()
+        return descend(q.literal, an, x, s.part, [], y, .Vertices, q.distance, mut stats.exact) ||
+            (q.distance.radians < PI * 0.5 &&
+                descend(q.literal, an, x, s.part, [], y, .Interiors, q.distance, mut stats.exact))
+    }
+    read_rings(mut s.header, g)
+    edge_runs(mut s.runs, s.header, g.count)
+    if s.runs.len() != count { fail reject("ball_count") }
+    s.loaded = std.u64.MAX
+    s.part.axis = face(p)
+    s.part.geometry.kind = LINE
+    if edge_visit(q, x, g, nodes, root_node(count), mut s, mut stats)? { return true }
+    if g.kind != AREA { return false }
+    if q.literal.geometry.kind == AREA {
+        for r in s.header.rings {
+            if r.shell && r.start > 0 {
+                stats.exact.vertices += 1
+                if in_literal(q, vertex(g, r.start)?.p) { return true }
+            }
+        }
+        for r in q.literal.geometry.rings {
+            if r.shell {
+                let sample = q.literal.geometry.vertices[r.start].p
+                if locate_sample(g, nodes, sample, mut s, mut stats)? { return true }
+            }
+        }
+        return false
+    }
+    locate_sample(g, nodes, q.literal.geometry.vertices[0].p, mut s, mut stats)?
+}
