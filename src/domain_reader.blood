@@ -12,7 +12,6 @@ priv struct DomainId {
     rows: u64
 }
 
-@derive(Copy)
 priv struct DomainReader {
     root: DomainId
     seg: Segment
@@ -24,7 +23,6 @@ priv struct DomainRows {
     rows: Bits
 }
 
-@derive(Copy)
 priv struct DomainColumn {
     id: DomainId
     field: u64
@@ -45,15 +43,15 @@ priv fn domain_reader(inv: Inventory, maps: [std.ReadMap], i: u64)
     let id = root_id(inv, i)
     let seg = member(maps, i)?
     let data = maps[2 * i + 1].view_of()
-    if id.stamp != seg.stamp || seg.rows != id.rows || seg.version != 6 ||
+    if id.stamp != seg.stamp || seg.rows != id.rows ||
         data.len != inv.entries[i].mask.bytes ||
         (data.len != 0 && (data.len < 32 || word(data, 8) != id.key ||
             word(data, 24) != inv.entries[i].deleted)) { fail reject("column_reader") }
-    DomainReader { root: id, seg, mask: mask_for(maps, i) }
+    DomainReader { root: id, seg: move seg, mask: mask_for(maps, i) }
 }
 
 priv fn child_id(reader: DomainReader) -> DomainId fails { Rejection } {
-    if word(reader.seg.manifest, 32) != 2 { fail reject("column_domain") }
+    if reader.seg.version != 6 || word(reader.seg.manifest, 32) != 2 { fail reject("column_domain") }
     let id = reader.root
     id.domain = 1
     id.rows = word(reader.seg.manifest, 88)
@@ -171,8 +169,8 @@ test "only live eligible roots of this pinned reader may enter exact scanning" {
     let seg = open_segment(data, false)?
     let id = DomainId { directory: 1, generation: 2, key: 3, stamp: seg.stamp, domain: 0, rows: 1 }
     let mask: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
-    let deleted = DomainReader { root: id, seg, mask: mask[0..8] }
-    let live = DomainReader { root: id, seg, mask: mask[0..0] }
+    let deleted = DomainReader { root: id, seg: move seg, mask: mask[0..8] }
+    let live = DomainReader { root: id, seg: open_segment(data, false)?, mask: mask[0..0] }
     let query: [f32; 2] = [0.0, 0.0]
     let top = vector_top(query[0..2], 1)?
     for i in 0..6 {

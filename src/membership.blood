@@ -68,6 +68,7 @@ priv struct TextStats {
 }
 
 priv struct Selector {
+    bindings: Vec<RootBinding>
     exact: Vec<Vec<u8>>
     ranges: Vec<Interval>
     exact_list: bool
@@ -168,7 +169,7 @@ priv fn selector(inv: Inventory, n: std.json.DocNode, fields: PropertyFields, qu
         output = query_output(n, true, mut count)?
     }
     if n.len() != count { fail reject(if query { "query_member" } else { "condition" }) }
-    Selector { exact: move exact, ranges: move ranges, exact_list, single_range,
+    Selector { bindings: root_bindings(inv.columns, fields)?, exact: move exact, ranges: move ranges, exact_list, single_range,
         text: move text, scopes: move scopes, window: move window, output }
 }
 
@@ -419,28 +420,11 @@ priv fn selection_stats(plan: Selector) -> SelectionStats {
 // The directory assigns the work. A segment cannot start more tasks.
 priv fn select_member(inv: Inventory, maps: [std.ReadMap], i: u64, plan: Selector, mut work: Expansion,
     mut stats: SelectionStats, mut spatial_work: LiteralWork) -> DomainRows fails { Rejection } {
-    let seg = member(maps, i)?
-    let mask = mask_for(maps, i)
-    // A zero size means no condition yet. An empty result still
-    // has one bit for each row in the segment.
-    let keep = bits(0)
-    if plan.exact.len() > 0 {
-        keep = exact_rows(seg, mask, plan.exact.view_of(), mut stats.exact)?
-    }
-    // Each range and scope reports its own live count, even if
-    // another condition has already ruled out this segment.
-    for j in 0..plan.ranges.len() {
-        let found = range_rows(seg, mask, plan.ranges[j], mut stats.ranges[j])?
-        if keep.size == 0 { keep = move found }
-        else { intersect_rows(mut keep, found) }
-    }
-    for j in 0..plan.scopes.len() {
-        let start = std.perf.now_ns()
-        let parents = scope_rows(seg, mask, plan.scopes[j], mut stats.scopes[j])?
-        stats.scopes[j].ns += std.perf.now_ns() - start
-        if keep.size == 0 { keep = move parents }
-        else { intersect_rows(mut keep, parents) }
-    }
+    let reader = domain_reader(inv, maps, i)?
+    let seg = reader.seg
+    let mask = reader.mask
+    let properties = property_rows(reader, plan, mut stats)?
+    let keep = move properties.rows
     // Even an empty range cannot reduce the number of live words
     // expanded across the directory. Only the row count is local.
     if plan.text is .Some(t) {
@@ -453,7 +437,7 @@ priv fn select_member(inv: Inventory, maps: [std.ReadMap], i: u64, plan: Selecto
     } else if plan.window is .Cap { cap: q } {
         filter_cap(mut keep, seg, q, mut stats.geometry_decodes)?
     }
-    DomainRows { id: root_id(inv, i), rows: move keep }
+    DomainRows { id: properties.id, rows: move keep }
 }
 
 priv fn spatial_stats(plan: Selector, mut stats: SelectionStats, mut spatial_work: LiteralWork) {

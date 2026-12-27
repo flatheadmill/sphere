@@ -1,0 +1,184 @@
+namespace sphere
+
+// Compile the bridge to the reference dictionary once per request. Numeric
+// path IDs and column field IDs are distinct declaration-order namespaces.
+priv struct RootBinding {
+    field: u64
+    prefix: std.bytes.Bytes
+}
+
+priv fn root_bindings(columns: Option<ColumnConfig>, fields: PropertyFields)
+    -> Vec<RootBinding> fails { Rejection } {
+    let .Some(c) = columns else { return [] }
+    let result: Vec<RootBinding> = []
+    for i in 0..c.roots.len() {
+        let f = c.roots[i]
+        if f.kind == "vector" { continue }
+        let prefix = std.bytes.Bytes.new()
+        for name in f.path { key_part(mut prefix, name) }
+        if f.kind == "number" {
+            let .Some(id) = field_number(fields, prefix) else { fail reject("column_number") }
+            prefix.clear()
+            number_prefix(mut prefix, id)
+        } else {
+            prefix.push_byte(2)
+        }
+        result.push(RootBinding { field: i, prefix: move prefix })
+    }
+    move result
+}
+
+priv fn binding_for(bindings: [RootBinding], key: [u8]) -> Option<(u64, u64)> {
+    for b in bindings {
+        if std.bytes.starts_with(key, b.prefix) { return .Some((b.field, b.prefix.len())) }
+    }
+    .None
+}
+
+// A stored string is decoded UTF-8. A stored decimal is the exact ordered
+// key without the dictionary tag and ID. Both comparisons skip missing slots.
+priv fn column_equal(column: DomainColumn, value: [u8]) -> DomainRows fails { Rejection } {
+    if column.kind == DOMAIN_VECTOR { fail reject("vector_leaf") }
+    let rows = bits(column.id.rows)
+    for i in 0..column.id.rows {
+        if scalar_slot(column.bytes, i)? is .Some(s) {
+            if std.bytes.cmp(s, value) == .Equal { mark(mut rows, i)? }
+        }
+    }
+    DomainRows { id: column.id, rows: move rows }
+}
+
+priv fn column_range(column: DomainColumn, bounds: Interval) -> DomainRows fails { Rejection } {
+    if column.kind != DOMAIN_NUMBER { fail reject("column_number") }
+    let start = bounds.start.view_of()
+    let end = bounds.end.view_of()
+    // A five-byte exclusive end denotes the successor field, not a value.
+    // A five-byte start is the empty prefix, below every decimal.
+    let lower = start[5..start.len]
+    let upper = end[5..end.len]
+    let rows = bits(column.id.rows)
+    for i in 0..column.id.rows {
+        if scalar_slot(column.bytes, i)? is .Some(s) {
+            if std.bytes.cmp(s, lower) != .Less &&
+                (upper.len == 0 || std.bytes.cmp(s, upper) == .Less) {
+                mark(mut rows, i)?
+            }
+        }
+    }
+    DomainRows { id: column.id, rows: move rows }
+}
+
+// Compare whole live row identities, not cardinalities. The regular
+// selector continues to collect the reference posting counters.
+priv fn witnessed(id: DomainId, move selected: DomainRows, expected: Bits)
+    -> DomainRows fails { Rejection } {
+    check_rows(id, selected)?
+    if selected.rows.size != expected.size { fail reject("column_selection") }
+    for i in 0..expected.words.len() {
+        if selected.rows.words[i] != expected.words[i] { fail reject("column_membership") }
+    }
+    move selected
+}
+
+priv fn column_exacts(reader: DomainReader, plan: Selector) -> DomainRows fails { Rejection } {
+    let keep = live_roots(reader)?
+    for i in 0..plan.exact.len() {
+        let key = plan.exact[i].view_of()
+        if binding_for(plan.bindings.view_of(), key) is .Some((field, prefix)) {
+            let found = column_equal(domain_column(reader, field)?, key[prefix..key.len])?
+            intersect_domain(mut keep, found)?
+        } else {
+            // Non-column paths retain ordinary array membership semantics.
+            let stats: Vec<ExactStats> = [std.Default.default()]
+            let rows = exact_rows(reader.seg, reader.mask, plan.exact.view_of()[i..i + 1], mut stats)?
+            intersect_domain(mut keep, DomainRows { id: reader.root, rows: move rows })?
+        }
+    }
+    move keep
+}
+
+priv fn column_scope(reader: DomainReader, scope: Scope) -> DomainRows fails { Rejection } {
+    if scope.group != 0 { fail reject("column_domain") }
+    let id = child_id(reader)?
+    let roots = word(reader.seg.manifest, 96)
+    let keep = DomainRows { id, rows: bits(id.rows) }
+    for row in 0..id.rows { mark(mut keep.rows, row)? }
+    for key in scope.exact {
+        let field = roots + std.bytes.load_u32_be(key, 1).to_u64()
+        let column = domain_column(reader, field)?
+        let found = column_equal(column, key.view_of()[5..key.len()])?
+        intersect_domain(mut keep, found)?
+    }
+    for bounds in scope.ranges {
+        let field = roots + std.bytes.load_u32_be(bounds.start, 1).to_u64()
+        let found = column_range(domain_column(reader, field)?, bounds)?
+        intersect_domain(mut keep, found)?
+    }
+    // One projection per scope, never per child predicate. Two independent
+    // scopes are allowed to choose different rows under the same parent.
+    project_children(reader, keep)?
+}
+
+priv fn add_condition(mut keep: DomainRows, move found: DomainRows) fails { Rejection } {
+    if keep.rows.size == 0 {
+        check_rows(keep.id, found)?
+        keep = move found
+    } else {
+        intersect_domain(mut keep, found)?
+    }
+}
+
+priv fn property_rows(reader: DomainReader, plan: Selector, mut stats: SelectionStats)
+    -> DomainRows fails { Rejection } {
+    let seg = reader.seg
+    let mask = reader.mask
+    let id = reader.root
+    // A zero size means no condition yet. An empty result still has one
+    // bit per root. This sentinel never crosses into exact vector execution.
+    let keep = DomainRows { id, rows: bits(0) }
+    if plan.exact.len() > 0 {
+        let posted = exact_rows(seg, mask, plan.exact.view_of(), mut stats.exact)?
+        if plan.bindings.len() != 0 {
+            keep = witnessed(id, column_exacts(reader, plan)?, posted)?
+        } else {
+            keep.rows = move posted
+        }
+    }
+    // Each range and scope reports its own live count, even if another
+    // condition has already ruled out this segment.
+    for j in 0..plan.ranges.len() {
+        let bounds = plan.ranges[j]
+        let posted = range_rows(seg, mask, bounds, mut stats.ranges[j])?
+        if binding_for(plan.bindings.view_of(), bounds.start) is .Some((field, _)) {
+            let selected = live_roots(reader)?
+            intersect_domain(mut selected, column_range(domain_column(reader, field)?, bounds)?)?
+            add_condition(mut keep, witnessed(id, move selected, posted)?)?
+        } else {
+            add_condition(mut keep, DomainRows { id, rows: move posted })?
+        }
+    }
+    for j in 0..plan.scopes.len() {
+        let start = std.perf.now_ns()
+        let posted = scope_rows(seg, mask, plan.scopes[j], mut stats.scopes[j])?
+        stats.scopes[j].ns += std.perf.now_ns() - start
+        if seg.version == 6 {
+            let selected = column_scope(reader, plan.scopes[j])?
+            add_condition(mut keep, witnessed(id, move selected, posted)?)?
+        } else {
+            add_condition(mut keep, DomainRows { id, rows: move posted })?
+        }
+    }
+    move keep
+}
+
+test "equal counts cannot hide a column and posting membership disagreement" {
+    let id = DomainId { directory: 1, generation: 2, key: 3, stamp: 4, domain: 0, rows: 2 }
+    let selected = DomainRows { id, rows: bits(2) }
+    let expected = bits(2)
+    mark(mut selected.rows, 0)?
+    mark(mut expected, 1)?
+    assert try {
+        let _ = witnessed(id, move selected, expected)?
+        false
+    } catch { Rejection { reason } => reason == "column_membership" }
+}

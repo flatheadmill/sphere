@@ -136,7 +136,6 @@ priv struct Table {
     data: [u8]
 }
 
-@derive(Copy)
 priv struct Segment {
     rows: u64
     records: u64

@@ -125,6 +125,20 @@ priv fn leaf_bytes(arena: [u8], entry: [u8]) -> LeafBytes from { arena } fails {
     }
 }
 
+priv fn decimal_payload(data: [u8]) -> bool {
+    if data.len == 1 { return data[0] == 1 }
+    if data.len < 11 || (data[0] != 0 && data[0] != 2) { return false }
+    let invert: u8 = if data[0] == 0 { 255 } else { 0 }
+    if data[data.len - 1] != invert { return false }
+    for i in 9..data.len - 1 {
+        let digit = data[i] ^ invert
+        if digit < '0' || digit > '9' || (digit == '0' && (i == 9 || i == data.len - 2)) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn check_leaf(bytes: LeafBytes, kind: u64, dimension: u64, rows: u64)
     fails { Rejection } {
     if bytes.presence.len != rows { fail reject("column_length") }
@@ -140,7 +154,15 @@ priv fn check_leaf(bytes: LeafBytes, kind: u64, dimension: u64, rows: u64)
         if end < start || end > bytes.data.len { fail reject("column_offset") }
         let flag = bytes.presence[row]
         if flag > 1 || (flag == 0 && start != end) { fail reject("column_presence") }
-        if flag == 1 && kind == DOMAIN_NUMBER && start == end { fail reject("column_number") }
+        if flag == 1 {
+            if kind == DOMAIN_NUMBER {
+                if !decimal_payload(bytes.data[start..end]) { fail reject("column_number") }
+            } else {
+                std.bytes.validate_utf8(bytes.data[start..end]) catch {
+                    std.Malformed { .. } => fail reject("column_string")
+                }
+            }
+        }
         start = end
     }
 }
@@ -262,4 +284,62 @@ test "missing and present empty scalars differ; interior offsets cannot decrease
             DOMAIN_STRING, 0, 3)?
         false
     } catch { Rejection { reason } => reason == "column_offset" }
+}
+
+test "rehashed nonmonotone parent starts fail even if both endpoints and all counts agree" {
+    let d = read_declaration(r#"{"columns":{"budget":8192,"roots":[]},"groups":[{"path":["g"],"children":[{"name":"s","kind":"string"}]}]}"#)?
+    let .Some(c) = d.columns else { fail reject("columns") }
+    let config = declaration(d.text, d.distance, d.numeric, d.groups, d.columns)
+    let leaves = domain_builders(c, d.groups)
+    let b = builder()
+    for i in 0..3 {
+        b.ordinals.push_u64_le(i + 1)
+        finish(mut b.geometry)
+        finish(mut b.balls)
+        finish(mut b.envelopes)
+    }
+    append_scalar(mut leaves[0], false, "")
+    append_scalar(mut leaves[0], false, "")
+    let starts = std.bytes.Bytes.new()
+    for n in [0u32, 2, 1, 2] { starts.push_u32_le(n) }
+    write_group(mut b.groups, starts, 2, column())?
+    seal_domains(mut b, config, 0, leaves.view_of())?
+    let data = assemble(b, 3, 0, config, 6)
+    assert try {
+        let _ = open_segment(data, false)?
+        false
+    } catch { Rejection { reason } => reason == "group_bounds" }
+}
+
+test "same-sized payloads cannot change role or move to another envelope" {
+    let d = read_declaration(r#"{"columns":{"budget":8192,"roots":[{"path":["a"],"kind":"string"},{"path":["b"],"kind":"string"}]}}"#)?
+    let .Some(c) = d.columns else { fail reject("columns") }
+    let config = declaration(d.text, d.distance, d.numeric, d.groups, d.columns)
+    let leaves = domain_builders(c, d.groups)
+    let b = builder()
+    b.ordinals.push_u64_le(1)
+    finish(mut b.geometry)
+    finish(mut b.balls)
+    b.envelopes.data.push_str("a")
+    finish(mut b.envelopes)
+    append_scalar(mut leaves[0], true, "x")
+    append_scalar(mut leaves[1], true, "y")
+    seal_domains(mut b, config, 2, leaves.view_of())?
+    let good = assemble(b, 1, 0, config, 6)
+    let _ = open_segment(good, false)?
+    b.arena.set(17, 'y')
+    b.arena.set(35, 'x')
+    let swapped = assemble(b, 1, 0, config, 6)
+    assert try {
+        let _ = open_segment(swapped, false)?
+        false
+    } catch { Rejection { reason } => reason == "column_binding" }
+    b.arena.set(17, 'x')
+    b.arena.set(35, 'y')
+    b.envelopes.data.set(0, 'b')
+    let moved = assemble(b, 1, 0, config, 6)
+    assert try {
+        let _ = open_segment(moved, false)?
+        false
+    } catch { Rejection { reason } => reason == "column_binding" }
 }
