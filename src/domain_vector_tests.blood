@@ -1,5 +1,19 @@
 namespace sphere
 
+test "domain vector distance fixes coordinate order and separate rounding" {
+    let p = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    vector_append(mut p, mut b, 5, .Some([134217728.0f32, 1.0, 1.0, 1.0, 1.0]))?
+    // Small addends individually round away after 2^54. A reversed or tree
+    // reduction would preserve four, changing exact ties and the cutoff.
+    assert vector_distance(b, [0.0f32, 0.0, 0.0, 0.0, 0.0]) == 18014398509481984.0
+    let p2 = std.bytes.Bytes.new()
+    let b2 = std.bytes.Bytes.new()
+    vector_append(mut p2, mut b2, 2, .Some([8512.0f32, 745728.0]))?
+    // A fused multiply-add produces the next binary64 value instead.
+    assert vector_distance(b2, [-0.4609375f32, -1.6015625]).to_bits() == 0x42602fe6e42bb8e0
+}
+
 test "domain vector rounds the raw decimal once and preserves small signed coordinates" {
     // 1 + 2^-24 is exactly halfway. The second spelling is just above it,
     // yet the two spellings round to the same binary64 value.
