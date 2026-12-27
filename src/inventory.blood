@@ -318,13 +318,6 @@ priv fn check_mapped_entries(inv: Inventory, maps: [std.ReadMap]) fails { Reject
     }
 }
 
-priv fn snapshot(dir: str, mut maps: Vec<std.ReadMap>, audit: bool) -> Inventory
-    needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
-    let inv = pin_snapshot(dir, mut maps, audit)?
-    if !audit { check_mapped_entries(inv, maps.view_of())? }
-    move inv
-}
-
 priv fn pin_snapshot(dir: str, mut maps: Vec<std.ReadMap>, audit: bool) -> Inventory
     needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
     let pin = std.sys.Fs.lock_path("$dir/readers", .Shared)?
@@ -416,12 +409,18 @@ priv fn database(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Events }
         mutate(dir, args)?
         return
     }
-    let audit = args[2] == "audit"
-    if audit { let _ = physical_rows(args)? }
-    let maps: Vec<std.ReadMap> = Vec.new()
-    defer close_maps(move maps)
-    let inv = snapshot(dir, mut maps, audit)?
-    Events.phase("mapped")?
-    if audit { audit_collection(inv, mut maps)? }
-    else { read_collection(inv, maps.view_of(), args)? }
+    if args[2] == "audit" {
+        // Audit consumes a different file sequence, including receipt logs.
+        let _ = physical_rows(args)?
+        let maps: Vec<std.ReadMap> = []
+        defer close_maps(move maps)
+        let inv = pin_snapshot(dir, mut maps, true)?
+        Events.phase("mapped")?
+        audit_collection(inv, mut maps)?
+    } else {
+        let pinned = query_snapshot(dir)?
+        defer close_query(move pinned)
+        Events.phase("mapped")?
+        read_collection(pinned, args)?
+    }
 }

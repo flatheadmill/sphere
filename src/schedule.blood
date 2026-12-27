@@ -143,14 +143,15 @@ priv fn add_spatial(mut total: LiteralWork, part: LiteralWork) {
     add_probes(mut total.within.exact, part.within.exact)
 }
 
-priv fn directory_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare: bool, workers: u64)
+priv fn directory_rows(pinned: QuerySnapshot, plan: Selector, compare: bool, workers: u64)
     -> Selection needs { std.tasks.Tasks } fails { Rejection } {
+    let inv = pinned.inv
     // Expansion counts distinct words across the whole directory.
-    if plan.text is .Some(_) { return select_rows(inv, maps, plan, compare)? }
+    if plan.text is .Some(_) { return select_rows(pinned, plan, compare)? }
     let n = inv.entries.len()
     let grain = if !compare && plan.window is .All { PROPERTY_ROWS } else { SPATIAL_ROWS }
     let width = search_width(inv, workers, grain)
-    if width <= 1 { return select_rows(inv, maps, plan, compare)? }
+    if width <= 1 { return select_rows(pinned, plan, compare)? }
     let jobs = claims(n)
     let parts = std.tasks.run_workers(width, |_: u64| -> Part<LocalSelection> {
         let work = Expansion { seen: Map.new(), excess_rows: false, stats: std.Default.default() }
@@ -159,7 +160,7 @@ priv fn directory_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, comp
         }
         let part = Part { data: move data, error: .None }
         while claim(jobs) is .Some(i) {
-            let found = select_member(inv, maps, i, plan, mut work,
+            let found = select_member(pinned, i, plan, mut work,
                 mut part.data.stats, mut part.data.spatial) catch {
                 Rejection { reason } => {
                     stop(jobs, mut part, i, move reason)
@@ -174,20 +175,20 @@ priv fn directory_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, comp
     let stats = selection_stats(plan)
     let spatial: LiteralWork = std.Default.default()
     let rows: Vec<DomainRows> = []
-    for i in 0..n { rows.push(DomainRows { id: root_id(inv, i), rows: bits(0) }) }
+    for i in 0..n { rows.push(DomainRows { id: root_id(pinned, i), rows: bits(0) }) }
     for i in 0..parts.len() {
         add_counters(mut stats, parts[i].data.stats)
         add_spatial(mut spatial, parts[i].data.spatial)
         for j in 0..parts[i].data.rows.len() {
             let index = parts[i].data.rows[j].0
             rows[index] = std.mem.replace(mut parts[i].data.rows[j].1,
-                DomainRows { id: root_id(inv, index), rows: bits(0) })
+                DomainRows { id: root_id(pinned, index), rows: bits(0) })
         }
     }
     spatial_stats(plan, mut stats, mut spatial)
     if compare {
         let fields = property_fields(inv.numeric, inv.groups, inv.columns)?
-        check_directory(inv, maps, plan, rows.view_of(), fields, width)?
+        check_directory(pinned, plan, rows.view_of(), fields, width)?
     }
     if !plan.exact_list { stats.exact.clear() }
     Selection { rows: move rows, stats: move stats }
@@ -195,15 +196,18 @@ priv fn directory_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, comp
 
 // Complete selection before starting verification. A selection
 // error in a later segment precedes any verification error.
-priv fn check_directory(inv: Inventory, maps: [std.ReadMap], plan: Selector, rows: [DomainRows],
+priv fn check_directory(pinned: QuerySnapshot, plan: Selector, rows: [DomainRows],
     fields: PropertyFields, width: u64) needs { std.tasks.Tasks } fails { Rejection } {
+    let inv = pinned.inv
     let jobs = claims(rows.len)
     let parts = std.tasks.run_workers(width, |_: u64| -> Part<()> {
         let part = Part { data: (), error: .None }
         while claim(jobs) is .Some(i) {
             try {
-                let seg = member(maps, i)?
-                check_membership(plan, seg, mask_for(maps, i), rows[i].rows, fields, inv.groups)?
+                let reader = domain_reader(pinned, i)?
+                let seg = reader.seg
+                check_rows(reader.root, rows[i])?
+                check_membership(plan, seg, reader.mask, rows[i].rows, fields, inv.groups)?
             } catch {
                 Rejection { reason } => {
                     stop(jobs, mut part, i, move reason)
@@ -218,18 +222,20 @@ priv fn check_directory(inv: Inventory, maps: [std.ReadMap], plan: Selector, row
 
 // A cap query verifies each segment as it goes. It reports separate
 // counters for each segment, even after reaching the output limit.
-priv fn search_caps(inv: Inventory, maps: [std.ReadMap], spec: Request, compare: bool,
+priv fn search_caps(pinned: QuerySnapshot, spec: Request, compare: bool,
     fields: PropertyFields, width: u64) -> (Vec<DomainRows>, Vec<Stats>)
     needs { std.tasks.Tasks } fails { Rejection } {
+    let inv = pinned.inv
     let n = inv.entries.len()
     let jobs = claims(n)
     let parts = std.tasks.run_workers(width, |_: u64| -> Part<Vec<(u64, Found)>> {
         let part: Part<Vec<(u64, Found)>> = Part { data: [], error: .None }
         while claim(jobs) is .Some(i) {
             try {
-                let seg = member(maps, i)?
-                let key = inv.entries[i].file.key
-                let found = search(seg, spec, compare, fields, mask_for(maps, i), key, .None)?
+                let reader = domain_reader(pinned, i)?
+                let seg = reader.seg
+                let key = reader.root.key
+                let found = search(seg, spec, compare, fields, reader.mask, key, .None)?
                 part.data.push((i, move found))
             } catch {
                 Rejection { reason } => {
@@ -242,7 +248,7 @@ priv fn search_caps(inv: Inventory, maps: [std.ReadMap], spec: Request, compare:
     })
     check_parts(jobs, parts)?
     let rows: Vec<DomainRows> = []
-    for i in 0..n { rows.push(DomainRows { id: root_id(inv, i), rows: bits(0) }) }
+    for i in 0..n { rows.push(DomainRows { id: root_id(pinned, i), rows: bits(0) }) }
     let stats: Vec<Stats> = Vec.filled(n, std.Default.default())
     for i in 0..parts.len() {
         for j in 0..parts[i].data.len() {

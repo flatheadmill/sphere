@@ -1,5 +1,28 @@
 namespace sphere
 
+// One owner for the validated inventory and all of its mappings. Two
+// directories may contain byte-identical segments with equal counts of
+// different deletions. Never give a query independent choices of inventory
+// and maps: validate_mask has established their association at pin time.
+priv linear struct QuerySnapshot {
+    inv: Inventory
+    files: Vec<std.ReadMap>
+}
+
+priv fn query_snapshot(dir: str) -> QuerySnapshot from {}
+    needs { std.sys.Fs, Events } fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let files: Vec<std.ReadMap> = []
+    errdefer close_maps(move files)
+    let inv = pin_snapshot(dir, mut files, false)?
+    check_mapped_entries(inv, files.view_of())?
+    QuerySnapshot { inv: move inv, files: move files }
+}
+
+priv fn close_query(move pinned: QuerySnapshot) {
+    let QuerySnapshot { inv: _, files } = move pinned
+    close_maps(move files)
+}
+
 // Row numbers have meaning only inside this pinned directory generation,
 // immutable segment and declared domain. The generation also binds liveness.
 @derive(Copy, Eq)
@@ -31,23 +54,20 @@ priv struct DomainColumn {
     bytes: LeafBytes
 }
 
-priv fn root_id(inv: Inventory, i: u64) -> DomainId {
+priv fn root_id(pinned: QuerySnapshot, i: u64) -> DomainId {
+    let inv = pinned.inv
     let e = inv.entries[i]
     DomainId { directory: inv.directory, generation: inv.generation, key: e.file.key,
         stamp: e.file.stamp, domain: 0, rows: e.rows }
 }
 
-priv fn domain_reader(inv: Inventory, maps: [std.ReadMap], i: u64)
-    -> DomainReader from { maps } fails { Rejection } {
-    if i >= inv.entries.len() || i >= maps.len / 2 { fail reject("column_reader") }
-    let id = root_id(inv, i)
-    let seg = member(maps, i)?
-    let data = maps[2 * i + 1].view_of()
-    if id.stamp != seg.stamp || seg.rows != id.rows ||
-        data.len != inv.entries[i].mask.bytes ||
-        (data.len != 0 && (data.len < 32 || word(data, 8) != id.key ||
-            word(data, 24) != inv.entries[i].deleted)) { fail reject("column_reader") }
-    DomainReader { root: id, seg: move seg, mask: mask_for(maps, i) }
+priv fn domain_reader(pinned: QuerySnapshot, i: u64)
+    -> DomainReader from { pinned } fails { Rejection } {
+    if i >= pinned.inv.entries.len() { fail reject("column_reader") }
+    let root = root_id(pinned, i)
+    let seg = member(pinned.files.view_of(), i)?
+    if root.stamp != seg.stamp || root.rows != seg.rows { fail reject("column_reader") }
+    DomainReader { root, seg: move seg, mask: mask_for(pinned.files.view_of(), i) }
 }
 
 priv fn child_id(reader: DomainReader) -> DomainId fails { Rejection } {

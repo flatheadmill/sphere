@@ -24,9 +24,16 @@ def build():
     shutil.copytree(root / "src", work / "src")
     shutil.copy(root / "package.blood", work)
     shutil.copy(root / "tests/faults.blood", work / "src")
+    shutil.copy(root / "tests/domain_twins.blood", work / "src")
     entry = work / "src/sphere.blood"
     original = entry.read_text()
     assert original.count("std.sys.Host, Quiet") == 1
+    command = "} else { run(args)? }"
+    assert original.count(command) == 1
+    original = original.replace(command, r"""} else if args.len() == 3 && args[0] == "twins" {
+                provide { std.tasks.PoolTasks } { check_twins(args[1], args[2])? }
+                std.sys.Stdio.write_out("true\n")?
+            } else { run(args)? }""")
     entry.write_text(original.replace("std.sys.Host, Quiet", "std.sys.Host, Faults, Pause"))
     for args in [("load", "."), ("build", "--release", "-o", "sphere")]:
         subprocess.run([blood, *args], cwd=work, check=True,
@@ -66,11 +73,11 @@ def check(expected, physical):
 
 
 @contextlib.contextmanager
-def paused(phase, *args, payload=None):
+def paused(phase, *args, payload=None, **extra):
     # The test layer signals immediately before taking this lock.
     with (work / ".gate.lock").open("a") as gate:
         fcntl.flock(gate, fcntl.LOCK_EX)
-        p = launch(args, payload=payload, STOP_AT=phase, GATE="gate")
+        p = launch(args, payload=payload, STOP_AT=phase, GATE="gate", **extra)
         try:
             assert select.select([p.stderr], [], [], 10)[0], phase
             assert p.stderr.readline().strip() == phase.encode(), (phase, p.args)
@@ -203,6 +210,31 @@ def composition():
     print("composition recovery checks passed")
 
 
+def twin_snapshots():
+    settings = dict(columns=dict(budget=67108864, roots=[
+        dict(path=["v"], kind="vector", dimension=2), dict(path=["s"], kind="string")]))
+    (work / "twins-config").write_text(json.dumps(settings))
+    feature = dict(type="Feature", properties=dict(s="yes", v=[1, 0]),
+                   geometry=dict(type="Point", coordinates=[0, 0]))
+    (work / "twins-input").write_bytes((b"\x1e" + json.dumps(feature).encode() + b"\n") * 2048)
+    sources = []
+    for name, first in [("twins-a", 1), ("twins-b", 2)]:
+        finish(launch(("init", name, "twins-config")))
+        finish(launch(("db", name, "add", "twins-input", "token", "512")))
+        finish(launch(("db", name, "delete"), list(range(first, 2049, 512))))
+        inv = finish(launch(("db", name, "inspect")))
+        assert [e["deleted"] for e in inv["entries"]] == [1] * 4
+        sources.append([(work / name / f"sphere.{inv['directory']}.{e['file']['key']}").read_bytes()
+                        for e in inv["entries"]])
+    assert sources[0] == sources[1]
+    with paused("mapped", "twins", "twins-a", "twins-b", BLOOD_THREADS="4") as p:
+        finish(launch(("db", "twins-a", "delete"), list(range(2, 2049, 512))))
+        gc = finish(launch(("db", "twins-a", "gc", "apply")))
+        assert len(gc["unreferenced"]) == 4
+    assert finish(p) is True
+    print("equal segments, distinct masks and refreshed generations stay bound across workers")
+
+
 def column_boundary():
     # No input/row boundary here. The first parent and its missing vector
     # fit exactly. Parent 2 cannot fit even alone. Parent 3 needs a fresh
@@ -262,6 +294,7 @@ with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "workspace"
     build()
     column_boundary()
+    twin_snapshots()
     (work / "input").write_bytes(
         b'\x1e{"type":"Feature","properties":null,'
         b'"geometry":{"type":"Point","coordinates":[1,2]}}\n' * 4

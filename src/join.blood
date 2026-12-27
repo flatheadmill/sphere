@@ -496,8 +496,9 @@ priv fn eligible_postings(seg: Segment, probes: Bits, count: u64, mut sparse: st
     move words
 }
 
-priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode)
+priv fn spatial_join(pinned: QuerySnapshot, request: std.json.DocNode)
     needs { std.sys.Stdio } fails { std.sys.IoError, Rejection } {
+    let inv = pinned.inv
     let plan = plan_join(request, inv.distance)?
     let .Some(lhs) = request.get("left") else { fail reject("left") }
     let fields = property_fields(inv.numeric, inv.groups, inv.columns)?
@@ -509,10 +510,10 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
     let started = std.perf.now_ns()
     // A partner is not a condition on this side. Resolve both sides
     // in request order before choosing the driving direction.
-    let l = select_rows(inv, maps, left_plan, false)?
+    let l = select_rows(pinned, left_plan, false)?
     let selected_left = std.perf.now_ns()
     let r: Selection = std.Default.default()
-    if right_plan is .Some(p) { r = select_rows(inv, maps, p, false)? }
+    if right_plan is .Some(p) { r = select_rows(pinned, p, false)? }
     let selected_right = std.perf.now_ns()
     let parts: Vec<JoinSegment> = []
     let result = JoinResult {
@@ -522,11 +523,12 @@ priv fn spatial_join(inv: Inventory, maps: [std.ReadMap], request: std.json.DocN
     result.stats.left_ns = selected_left - started
     if !plan.self_join { result.stats.right_ns = selected_right - selected_left }
     for i in 0..inv.entries.len() {
-        let seg = member(maps, i)?
+        let reader = domain_reader(pinned, i)?
+        let seg = reader.seg
         check_anchors(seg)?
-        let mask = mask_for(maps, i)
-        check_rows(root_id(inv, i), l.rows[i])?
-        if !plan.self_join { check_rows(root_id(inv, i), r.rows[i])? }
+        let mask = reader.mask
+        check_rows(reader.root, l.rows[i])?
+        if !plan.self_join { check_rows(reader.root, r.rows[i])? }
         let left = std.mem.replace(mut l.rows[i].rows, bits(0))
         let right = if plan.self_join { Bits { words: left.words.clone(), size: left.size } }
             else { std.mem.replace(mut r.rows[i].rows, bits(0)) }

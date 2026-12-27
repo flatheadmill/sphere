@@ -2,9 +2,10 @@ namespace sphere
 
 // Use the existing directory selector for P. Ranking, output cardinality
 // and order belong to nearest, never to the predicate's output limit.
-priv fn nearest(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode,
+priv fn nearest(pinned: QuerySnapshot, request: std.json.DocNode,
     fields: PropertyFields, compare: bool, workers: u64) needs { std.sys.Stdio, std.tasks.Tasks }
     fails { Rejection, std.sys.IoError } {
+    let inv = pinned.inv
     unique_keys(request)?
     let .Some(c) = inv.columns else { fail reject("vector_field") }
     let .Some(spec) = request.get("nearest") else { fail reject("nearest") }
@@ -24,15 +25,15 @@ priv fn nearest(inv: Inventory, maps: [std.ReadMap], request: std.json.DocNode,
     if request.get("where") is .Some(predicate) {
         if request.len() != 2 { fail reject("nearest") }
         let plan = selector(inv, predicate, fields, false)?
-        let selected = directory_rows(inv, maps, plan, compare, workers)?
+        let selected = directory_rows(pinned, plan, compare, workers)?
         for i in 0..inv.entries.len() {
-            let reader = domain_reader(inv, maps, i)?
+            let reader = domain_reader(pinned, i)?
             scan_root_vectors(mut top, reader, field, selected.rows[i])?
         }
     } else {
         if request.len() != 1 { fail reject("nearest") }
         for i in 0..inv.entries.len() {
-            let reader = domain_reader(inv, maps, i)?
+            let reader = domain_reader(pinned, i)?
             scan_root_vectors(mut top, reader, field, live_roots(reader)?)?
         }
     }

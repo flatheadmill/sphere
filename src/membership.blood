@@ -418,9 +418,9 @@ priv fn selection_stats(plan: Selector) -> SelectionStats {
 
 // Return only live rows, whether the caller is a query or a join.
 // The directory assigns the work. A segment cannot start more tasks.
-priv fn select_member(inv: Inventory, maps: [std.ReadMap], i: u64, plan: Selector, mut work: Expansion,
+priv fn select_member(pinned: QuerySnapshot, i: u64, plan: Selector, mut work: Expansion,
     mut stats: SelectionStats, mut spatial_work: LiteralWork) -> DomainRows fails { Rejection } {
-    let reader = domain_reader(inv, maps, i)?
+    let reader = domain_reader(pinned, i)?
     let seg = reader.seg
     let mask = reader.mask
     let properties = property_rows(reader, plan, mut stats)?
@@ -449,15 +449,16 @@ priv fn spatial_stats(plan: Selector, mut stats: SelectionStats, mut spatial_wor
     }
 }
 
-priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare: bool)
+priv fn select_rows(pinned: QuerySnapshot, plan: Selector, compare: bool)
     -> Selection fails { Rejection } {
+    let inv = pinned.inv
     let started = std.perf.now_ns()
     let work = Expansion { seen: Map.new(), excess_rows: false, stats: std.Default.default() }
     let stats = selection_stats(plan)
     let spatial_work: LiteralWork = std.Default.default()
     let rows: Vec<DomainRows> = []
     for i in 0..inv.entries.len() {
-        let keep = select_member(inv, maps, i, plan, mut work, mut stats, mut spatial_work)?
+        let keep = select_member(pinned, i, plan, mut work, mut stats, mut spatial_work)?
         rows.push(move keep)
     }
     if work.excess_rows { fail reject("text_candidates") }
@@ -467,7 +468,8 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
         work.stats.selection_ns = selected - started
         // No envelope reads until the complete directory meets the bounds.
         for i in 0..rows.len() {
-            verify_strings(mut work.stats, t, member(maps, i)?, mut rows[i].rows)?
+            let reader = domain_reader(pinned, i)?
+            verify_strings(mut work.stats, t, reader.seg, mut rows[i].rows)?
         }
         work.stats.verification_ns = std.perf.now_ns() - selected
         stats.text = .Some(move work.stats)
@@ -475,7 +477,9 @@ priv fn select_rows(inv: Inventory, maps: [std.ReadMap], plan: Selector, compare
     if compare {
         let fields = property_fields(inv.numeric, inv.groups, inv.columns)?
         for i in 0..rows.len() {
-            check_membership(plan, member(maps, i)?, mask_for(maps, i), rows[i].rows, fields, inv.groups)?
+            let reader = domain_reader(pinned, i)?
+            check_rows(reader.root, rows[i])?
+            check_membership(plan, reader.seg, reader.mask, rows[i].rows, fields, inv.groups)?
         }
     }
     if !plan.exact_list { stats.exact.clear() }
@@ -517,15 +521,16 @@ priv fn write_selection_stats(mut out: std.bytes.Bytes, stats: SelectionStats, p
     }
 }
 
-priv fn write_matches(mut out: std.bytes.Bytes, inv: Inventory, maps: [std.ReadMap],
+priv fn write_matches(mut out: std.bytes.Bytes, pinned: QuerySnapshot,
     sets: [DomainRows], output: QueryOutput) needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
     let scratch = match_scratch(output.features)
     let limit = output.limit
     let count: u64 = 0
     for i in 0..sets.len {
         if count == limit { break }
-        let seg = member(maps, i)?
-        check_rows(root_id(inv, i), sets[i])?
+        let reader = domain_reader(pinned, i)?
+        let seg = reader.seg
+        check_rows(reader.root, sets[i])?
         for k in 0..sets[i].rows.words.len() {
             if count == limit { break }
             let pending = sets[i].rows.words[k]
@@ -533,15 +538,16 @@ priv fn write_matches(mut out: std.bytes.Bytes, inv: Inventory, maps: [std.ReadM
                 let row = k * 64 + pending.trailing_zeros()
                 pending = pending & (pending - 1)
                 if count > 0 { out.push_byte(',') }
-                write_match(mut out, mut scratch, seg, inv.entries[i].file.key, row, output.features)?
+                write_match(mut out, mut scratch, seg, reader.root.key, row, output.features)?
                 count += 1
             }
         }
     }
 }
 
-priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection, output: QueryOutput)
+priv fn write_selection(pinned: QuerySnapshot, selected: Selection, output: QueryOutput)
     needs { std.sys.Stdio } fails { Rejection, std.sys.IoError } {
+    let inv = pinned.inv
     let out = std.bytes.Bytes.new()
     let generation = inv.generation
     let total: u64 = 0
@@ -549,7 +555,7 @@ priv fn write_selection(inv: Inventory, maps: [std.ReadMap], selected: Selection
     out.push_str("{\"generation\":$generation,\"total\":$total")
     write_selection_stats(mut out, selected.stats, "")
     out.push_str(",\"matches\":[")
-    write_matches(mut out, inv, maps, selected.rows.view_of(), output)?
+    write_matches(mut out, pinned, selected.rows.view_of(), output)?
     out.push_str("]}\n")
     std.sys.Stdio.write_out(out)?
 }

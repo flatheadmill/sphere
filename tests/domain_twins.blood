@@ -1,0 +1,68 @@
+namespace sphere
+
+// Compiled only into recovery.py's private executable. Two different
+// inventories describe identical segment bytes and equal deletion counts.
+// A third snapshot refreshes the first directory after mask replacement.
+priv fn twin_selection(pinned: QuerySnapshot, plan: Selector, first: u64, count: u64)
+    -> Selection needs { std.tasks.Tasks } fails { Rejection } {
+    assert search_width(pinned.inv, 4, SPATIAL_ROWS) > 1
+    let selected = directory_rows(pinned, plan, true, 4)?
+    let serial = directory_rows(pinned, plan, true, 1)?
+    let q: [f32; 2] = [0.0, 0.0]
+    let top = vector_top(q[0..2], 1)?
+    for i in 0..pinned.inv.entries.len() {
+        let reader = domain_reader(pinned, i)?
+        let found = selected.rows[i]
+        check_rows(reader.root, found)?
+        check_rows(reader.root, serial.rows[i])?
+        assert count_rows(found.rows) == count
+        for j in 0..found.rows.words.len() {
+            assert found.rows.words[j] == serial.rows[i].rows.words[j]
+        }
+        scan_root_vectors(mut top, reader, 0, found)?
+    }
+    let hits = vector_results(move top)
+    assert hits.len() == 1 && hits[0].ordinal == first
+    move selected
+}
+
+priv fn reject_crossed(reader: DomainReader, other: DomainRows) fails { Rejection } {
+    let q: [f32; 2] = [0.0, 0.0]
+    let top = vector_top(q[0..2], 1)?
+    assert try {
+        scan_root_vectors(mut top, reader, 0, other)?
+        false
+    } catch { Rejection { reason } => reason == "column_selection" }
+    assert top.best.len() == 0
+}
+
+priv fn check_twins(a: str, b: str) needs { std.sys.Fs, Events, std.tasks.Tasks }
+    fails { Rejection, std.sys.IoError, std.os.Errno } {
+    let old = query_snapshot(a)?
+    defer close_query(move old)
+    let twin = query_snapshot(b)?
+    defer close_query(move twin)
+    Events.phase("mapped")?
+    let fresh = query_snapshot(a)?
+    defer close_query(move fresh)
+    assert old.inv.directory != twin.inv.directory && old.inv.generation == twin.inv.generation
+    assert old.inv.directory == fresh.inv.directory && old.inv.generation < fresh.inv.generation
+    let fields = property_fields(old.inv.numeric, old.inv.groups, old.inv.columns)?
+    let doc = std.json.Doc.new()
+    parse(mut doc, r#"{"path":["s"],"eq":"yes"}"#)?
+    let plan = selector(old.inv, doc.root(), fields, false)?
+    let left = twin_selection(old, plan, 2, 511)?
+    let right = twin_selection(twin, plan, 1, 511)?
+    let next = twin_selection(fresh, plan, 3, 510)?
+    for i in 0..old.inv.entries.len() {
+        let reader = domain_reader(old, i)?
+        assert old.inv.entries[i].file == twin.inv.entries[i].file
+        assert old.inv.entries[i].file == fresh.inv.entries[i].file
+        assert old.inv.entries[i].mask.stamp != twin.inv.entries[i].mask.stamp
+        assert left.rows[i].rows.words[0] != right.rows[i].rows.words[0]
+        reject_crossed(reader, right.rows[i])?
+        // A subset of the old live rows. A liveness check alone would pass.
+        reject_crossed(reader, next.rows[i])?
+        reject_crossed(domain_reader(fresh, i)?, left.rows[i])?
+    }
+}
