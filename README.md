@@ -433,7 +433,7 @@ one that fits only a fresh batch starts it at the same source ordinal.
 
 Rebuild experimental `SPHERE16` directories that stored the budget in the
 segment declaration. That pre-release format is not accepted. Earlier
-`SPHERE11`–`SPHERE15` directories are unaffected.
+`SPHERE11` through `SPHERE15` directories are unaffected.
 
 Opening a reader validates the mapped columns once per invocation. Even
 ordinary directory selectors currently scan declared scalar and child
