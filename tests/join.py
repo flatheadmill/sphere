@@ -52,7 +52,19 @@ equator = line([-1, 0], [1, 0])
 cap = [[-135, 85], [-45, 85], [45, 85], [135, 85], [-135, 85]]
 hole = [[-135, 88], [-45, 88], [45, 88], [135, 88], [-135, 88]][::-1]
 face_boundary = area([square(42, 0, 6)])
+# The long west edge closes this ring. Its endpoint is not the first
+# point of the other member that follows it in the geometry column.
+rim = ([[i, 0] for i in range(6)] + [[5, i] for i in range(1, 5)]
+       + [[i, 4] for i in range(4, -1, -1)] + [[0, 0]])
+closed = area([rim], [square(7, 0, 1)])
 cases = [
+    (closed, line([-1, 2], [1, 2]), True),
+    (closed, line([-1, 2], [0, 2]), True),
+    (closed, line([-1, 5], [0, 4]), True),
+    (closed, line([-1, 2], [-0.001, 2]), False),
+    (closed, line([0.2, 2], [1, 2]), True),
+    (closed, line([6, 1], [6, 2]), False),
+    (area([rim, square(1, 1, 2)[::-1]]), line([1.1, 2], [2, 2]), False),
     (point(0, 90), area([cap]), True),
     (point(0, 90), area([cap, hole]), False),
     (area([square(46, 1, 1)]), face_boundary, True),
@@ -112,6 +124,13 @@ def queries(requests):
         stats = answer["stats"]
         work = stats["traversal"]
         assert stats["header_rejects"] <= stats["bounds_hits"]
+        sub = stats["refinement"]
+        assert sub["replacements"] <= sub["fits"]
+        assert sub["rejects"] <= sub["fits"] + sub["hits"]
+        assert sub["rejects"] <= (
+            sub["skipped_edge_pairs"] + sub["skipped_vertex_pairs"] + sub["skipped_vertex_arcs"])
+        if request["relation"] == "intersects" or not request["distance"]["value"]:
+            assert sub["skipped_vertex_pairs"] == sub["skipped_vertex_arcs"] == 0
         assert work["pruned_postings"] == stats["pruned_postings"]
         spans = work["resident_postings"] + work["terminal_postings"]
         assert work["postings"] == spans + work["pruned_postings"] + work["geographic_postings"]
@@ -259,6 +278,39 @@ with tempfile.TemporaryDirectory() as tmp:
             assert s["header_rejects"] == int(drive == "left")
             if drive == "left":
                 assert s["probe_decodes"] == 1 and s["bounds_hits"] == 3
+
+    # Reach the closing edge via leaf refinement, not containment.
+    directory = Path(tmp) / "leaf-closure"
+    load([feature(closed, dict(group="a")), feature(line([-1, 2], [1, 2]), dict(group="b"))], 1)
+    for drive in ("left", "right"):
+        q = join(a, b, drive=drive)
+        for answer in queries([q, dict(q, relation="within", distance=dict(unit="deg", value=0))]):
+            s = answer["stats"]
+            assert answer["total"] == 1 and s["refinement"]["fits"] > 0
+            assert s["edge_pairs"] > 0
+
+    # The same segment-local row and feature ID can refer to different
+    # shapes. Force repeated subspans, then delete and change their owners.
+    directory = Path(tmp) / "leaf-cache"
+    shifted = area([[[x + 10, y] for x, y in rim]])
+    features = [feature(g, dict(group=group)) for group, g in (
+        ("a", closed), ("a", shifted), ("b", line([-1, 2], [1, 2])),
+        ("b", line([-1, 1], [1, 1])), ("b", line([9, 2], [11, 2])),
+        ("b", line([9, 1], [11, 1])))]
+    for f in features:
+        f["id"] = 42
+    load(features, 1)
+    for step in ("split", "masked", "compacted"):
+        if step == "masked":
+            call("db", directory, "delete", request=[3])
+        if step == "compacted":
+            call("db", directory, "merge")
+        for drive in ("left", "right"):
+            q = join(a, b, drive=drive)
+            for answer in queries([q, dict(q, relation="within", distance=dict(unit="deg", value=0))]):
+                assert answer["stats"]["refinement"]["hits"] > 0
+                got = [(r["left"]["ordinal"], r["right"]["ordinal"]) for r in answer["matches"]]
+                assert got == ([(1, 3)] if step == "split" else []) + [(1, 4), (2, 5), (2, 6)]
 
     # A line spanning 59 degrees needs the full chord at its far end.
     # Give the traversal enough postings to subdivide the face.

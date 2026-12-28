@@ -755,11 +755,28 @@ be smaller than `distinct_probes` even when some probes are decoded again.
 
 After lookup, pairs that pass the anchor cap and box tests count toward
 `comparisons`. The root balls can still exclude a pair (`root_rejects`).
-To compare edges, the search descends both trees, splitting the side
-with more edges first.
-Each pass counts the node pairs visited (`ball_pairs`), the pairs set
-aside as too far apart (`ball_rejects`) and the remaining pairs of runs
-(`leaf_pairs`). These are counts of work, not distinct feature pairs.
+To compare edges, the search descends both stored trees, splitting the
+side with more edges first. Each pass counts the stored node pairs
+visited (`ball_pairs`), the pairs set aside as too far apart
+(`ball_rejects`) and the surviving pairs of runs (`leaf_pairs`).
+These are counts of work, not distinct feature pairs.
+
+Within a surviving pair the join halves the longer edge span until
+each side has at most four edges. It can skip a pair of spans if their
+balls are farther apart than the distance for this pass: zero for
+crossings, the requested distance for vertices and arc interiors.
+The join remembers up to 4,093 subspan balls per request, shared by
+both sides and all passes. It reuses a ball only for the same segment,
+row and edge interval. This does not change the trees on disk.
+
+In `stats.refinement`, `fits` counts balls computed, `hits` counts
+balls reused and `replacements` counts fits that displaced another
+ball. Each fit or hit leads to a separation test. The pairs of spans
+ruled out count toward `rejects`. Their `skipped_edge_pairs`,
+`skipped_vertex_pairs` and `skipped_vertex_arcs` count the individual
+tests covered by those rejections, not work left after finding a match.
+Each edge owns its start vertex. The last edge of a line also owns its
+end vertex. A point contributes one vertex and no edges.
 
 The absence of an edge crossing does not rule out containment. The
 search still tests a point from each component against the other area.

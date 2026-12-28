@@ -116,6 +116,7 @@ priv struct JoinStats {
     ball_pairs: u64
     ball_rejects: u64
     leaf_pairs: u64
+    refinement: RefinementStats
     edge_pairs: u64
     vertex_pairs: u64
     point_angles: u64
@@ -204,7 +205,7 @@ priv fn decode_shape(mut s: Shape, seg: Segment, row: u64) fails { Rejection } {
 }
 
 priv fn compare_stored(mut stats: JoinStats, a: Shape, an: [u8], b: Shape, seg: Segment,
-    row: u64, distance: Threshold) -> bool fails { Rejection } {
+    row: u64, distance: Threshold, mut leaves: LeafCache) -> bool fails { Rejection } {
     let bound = a.extent + b.extent + distance.chord
     if beyond(a.geometry.vertices[0].p, b.geometry.vertices[0].p, bound) {
         stats.cap_rejects += 1
@@ -219,11 +220,11 @@ priv fn compare_stored(mut stats: JoinStats, a: Shape, an: [u8], b: Shape, seg: 
     // The decoded shape may already be in the cache. Do not touch
     // the tree column until the shape bounds have failed to settle it.
     let bn = stored_nodes(seg, row, b)?
-    compare_shapes(mut stats, a, an, b, bn, apart, distance)
+    compare_shapes(mut stats, a, an, b, bn, apart, distance, mut leaves)
 }
 
 priv fn compare_shapes(mut stats: JoinStats, a: Shape, an: [u8], b: Shape, bn: [u8],
-    apart: bool, distance: Threshold) -> bool {
+    apart: bool, distance: Threshold, mut leaves: LeafCache) -> bool {
     if distance.radians == PI { return true }
     let x = root_node(a.runs.len())
     let y = root_node(b.runs.len())
@@ -238,7 +239,7 @@ priv fn compare_shapes(mut stats: JoinStats, a: Shape, an: [u8], b: Shape, bn: [
         let inside = sample_hit(a, b)
         stats.containment_ns += std.perf.now_ns() - start
         let hit = inside || (x.count > 0 && y.count > 0 &&
-            descend(a, an, x, b, bn, y, .Crossings, std.Default.default(), mut stats))
+            descend(a, an, x, b, bn, y, .Crossings, std.Default.default(), mut leaves, mut stats))
         stats.intersection_ns += std.perf.now_ns() - start
         if hit || distance.radians == 0.0 { return hit }
     }
@@ -246,9 +247,9 @@ priv fn compare_shapes(mut stats: JoinStats, a: Shape, an: [u8], b: Shape, bn: [
     // Look for a close vertex pair before computing perpendiculars.
     // At a hemisphere or more the open complement of a vertex cap
     // is convex, so the vertex pairs alone suffice for disjoint arcs.
-    let near = descend(a, an, x, b, bn, y, .Vertices, distance, mut stats) ||
+    let near = descend(a, an, x, b, bn, y, .Vertices, distance, mut leaves, mut stats) ||
         ((x.count > 0 || y.count > 0) && distance.radians < PI * 0.5 &&
-            descend(a, an, x, b, bn, y, .Interiors, distance, mut stats))
+            descend(a, an, x, b, bn, y, .Interiors, distance, mut leaves, mut stats))
     stats.distance_ns += std.perf.now_ns() - start
     near
 }
@@ -293,6 +294,7 @@ priv fn excluded(mut saved: SavedBound, ordinal: u64, a: Shape, root: Ball, dist
 }
 
 priv struct ProbeCache {
+    leaves: LeafCache
     bounds: Vec<SavedBound>
     keys: Vec<u64>
     shapes: Vec<Shape>
@@ -302,6 +304,7 @@ priv fn probe_cache(count: u64) -> ProbeCache {
     let shapes: Vec<Shape> = []
     for i in 0..(SLOTS + 1) { shapes.push(shape()) }
     ProbeCache {
+        leaves: leaf_cache(4093),
         bounds: Vec.filled(if count < 65536 { count } else { 65536u64 }, SavedBound.Empty),
         keys: Vec.filled(SLOTS + 1, 0), shapes: move shapes
     }
@@ -344,7 +347,9 @@ priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment,
 }
 
 priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSegment,
-    a: Shape, an: [u8], root: Ball, at: u64, row: u64, distance: Threshold) -> bool fails { Rejection } {
+    a: Shape, an: [u8], root: Ball, at: u64, driver: Address, probe: Address,
+    distance: Threshold) -> bool fails { Rejection } {
+    let row = probe.row
     let ordinal = word(part.seg.ordinals, row * 8)
     if ordinal == 0 { fail reject("ordinal") }
     let index = probe_index(part, at)
@@ -360,7 +365,9 @@ priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSeg
     } else if b.runs.len() == 0 {
         cache.bounds[pos] = .Root { ordinal, ball: node_ball(b, [], root_node(0)) }
     }
-    compare_stored(mut stats, a, an, b, part.seg, row, distance)?
+    cache.leaves.driver = driver
+    cache.leaves.probe = probe
+    compare_stored(mut stats, a, an, b, part.seg, row, distance, mut cache.leaves)?
 }
 
 priv fn check_anchors(seg: Segment) fails { Rejection } {
@@ -436,7 +443,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                     result.stats.distinct_probes += 1
                 }
                 if compare_probe(mut cache, mut result.stats, parts[j], a, an, root,
-                    at, row, plan.distance)? {
+                    at, driver, probe, plan.distance)? {
                     record_hit(mut result, plan, driver, probe)?
                     if !plan.pairs && !plan.self_join && plan.return_driver {
                         // All spans for this segment already exist; later

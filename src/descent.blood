@@ -10,7 +10,7 @@ priv fn local_nodes(s: Shape) -> std.bytes.Bytes {
     move out
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct Span {
     start: u64
     end: u64
@@ -52,10 +52,118 @@ priv enum Pass {
     Interiors,
 }
 
+priv const SUBSPAN_EDGES: u64 = 4
+
+@derive(Copy, Default, std.Json)
+priv struct RefinementStats {
+    fits: u64
+    hits: u64
+    replacements: u64
+    rejects: u64
+    skipped_edge_pairs: u64
+    skipped_vertex_pairs: u64
+    skipped_vertex_arcs: u64
+}
+
+// Runs partition a row's edges. Within one pinned inventory the row
+// address and absolute, nonempty edge interval identify the whole
+// subspan, even after eviction of the decoded geometry.
+@derive(Copy)
+priv struct CachedBall {
+    owner: Address
+    part: Span
+    bound: Ball
+}
+
+priv struct LeafCache {
+    driver: Address
+    probe: Address
+    limit: u64
+    slots: Vec<CachedBall>
+}
+
+priv fn leaf_cache(limit: u64) -> LeafCache {
+    let origin = Address { index: 0, row: 0 }
+    LeafCache { driver: origin, probe: origin, limit, slots: [] }
+}
+
+priv fn subspan_ball(s: Shape, part: Span, owner: Address, mut leaves: LeafCache,
+    mut stats: RefinementStats) -> Ball {
+    let key = (owner.index << 23) ^ (owner.row << 9) ^ (part.start << 4) ^ (part.end - part.start)
+    let slot = key % leaves.limit
+    if leaves.slots.len() != 0 {
+        let prior = leaves.slots[slot]
+        if prior.owner == owner && prior.part == part {
+            stats.hits += 1
+            return prior.bound
+        }
+        if prior.part.end != 0 { stats.replacements += 1 }
+    }
+    // A closing edge ends at the ring's first vertex, not the next
+    // physical vertex. Use the same padded fit as the stored tree.
+    stats.fits += 1
+    let last = s.ends[part.end - 1]
+    let bound = fit(s.geometry, [Run { start: part.start, end: part.end, last }])
+    if leaves.slots.len() == 0 {
+        // Allocate only on the first split. An empty span is never a key.
+        let empty = CachedBall { owner, part: Span { start: 0, end: 0 }, bound }
+        leaves.slots = Vec.filled(leaves.limit, empty)
+    }
+    leaves.slots[slot] = CachedBall { owner, part, bound }
+    bound
+}
+
+// The stored leaf pair has already survived separation. Test each
+// child with this pass's chord, even when its ball came from the cache.
+priv fn refine(a: Shape, r: Span, u: Ball, b: Shape, s: Span, v: Ball,
+    pass: Pass, distance: Threshold, child: bool, mut leaves: LeafCache, mut stats: JoinStats) -> bool {
+    let m = r.end - r.start
+    let n = s.end - s.start
+    if child && separated(u, v, distance.chord) {
+        stats.refinement.rejects += 1
+        let p = vertex_end(a, r) - r.start
+        let q = vertex_end(b, s) - s.start
+        match pass {
+            .Crossings => { stats.refinement.skipped_edge_pairs += m * n }
+            .Vertices => { stats.refinement.skipped_vertex_pairs += p * q }
+            .Interiors => { stats.refinement.skipped_vertex_arcs += p * n + q * m }
+        }
+        return false
+    }
+    // A split vertex belongs to the right child; only the final
+    // child of a line owns its terminal vertex. A point has no edges
+    // to split but still supplies its single vertex in either pass.
+    if leaves.limit == 0 || (m <= SUBSPAN_EDGES && n <= SUBSPAN_EDGES) {
+        return match pass {
+            .Crossings => crossing(a, r, b, s, mut stats.edge_pairs)
+            .Vertices => near_vertices(a, r, b, s, distance, mut stats)
+            .Interiors => near_arcs(a, r, b, s, distance, mut stats) ||
+                near_arcs(b, s, a, r, distance, mut stats)
+        }
+    }
+    if m > n || (m == n && u.radius >= v.radius) {
+        let mid = r.start + m / 2
+        let left = Span { start: r.start, end: mid }
+        let right = Span { start: mid, end: r.end }
+        let first = subspan_ball(a, left, leaves.driver, mut leaves, mut stats.refinement)
+        if refine(a, left, first, b, s, v, pass, distance, true, mut leaves, mut stats) { return true }
+        let last = subspan_ball(a, right, leaves.driver, mut leaves, mut stats.refinement)
+        refine(a, right, last, b, s, v, pass, distance, true, mut leaves, mut stats)
+    } else {
+        let mid = s.start + n / 2
+        let left = Span { start: s.start, end: mid }
+        let right = Span { start: mid, end: s.end }
+        let first = subspan_ball(b, left, leaves.probe, mut leaves, mut stats.refinement)
+        if refine(a, r, u, b, left, first, pass, distance, true, mut leaves, mut stats) { return true }
+        let last = subspan_ball(b, right, leaves.probe, mut leaves, mut stats.refinement)
+        refine(a, r, u, b, right, last, pass, distance, true, mut leaves, mut stats)
+    }
+}
+
 // Split one side at a time. The two visits partition the original
 // product of edge runs. Only an exact test at a leaf can return true.
 priv fn descend(a: Shape, an: [u8], x: Node, b: Shape, bn: [u8], y: Node,
-    pass: Pass, distance: Threshold, mut stats: JoinStats) -> bool {
+    pass: Pass, distance: Threshold, mut leaves: LeafCache, mut stats: JoinStats) -> bool {
     let u = node_ball(a, an, x)
     let v = node_ball(b, bn, y)
     stats.ball_pairs += 1
@@ -67,20 +175,15 @@ priv fn descend(a: Shape, an: [u8], x: Node, b: Shape, bn: [u8], y: Node,
         stats.leaf_pairs += 1
         let r = span(a, x)
         let s = span(b, y)
-        return match pass {
-            .Crossings => crossing(a, r, b, s, mut stats.edge_pairs)
-            .Vertices => near_vertices(a, r, b, s, distance, mut stats)
-            .Interiors => near_arcs(a, r, b, s, distance, mut stats) ||
-                near_arcs(b, s, a, r, distance, mut stats)
-        }
+        return refine(a, r, u, b, s, v, pass, distance, false, mut leaves, mut stats)
     }
     if split_left(a, x, u, b, y, v) {
         let (l, r) = children(x)
-        descend(a, an, l, b, bn, y, pass, distance, mut stats) ||
-            descend(a, an, r, b, bn, y, pass, distance, mut stats)
+        descend(a, an, l, b, bn, y, pass, distance, mut leaves, mut stats) ||
+            descend(a, an, r, b, bn, y, pass, distance, mut leaves, mut stats)
     } else {
         let (l, r) = children(y)
-        descend(a, an, x, b, bn, l, pass, distance, mut stats) ||
-            descend(a, an, x, b, bn, r, pass, distance, mut stats)
+        descend(a, an, x, b, bn, l, pass, distance, mut leaves, mut stats) ||
+            descend(a, an, x, b, bn, r, pass, distance, mut leaves, mut stats)
     }
 }

@@ -135,7 +135,10 @@ priv fn test_literal(seg: Segment, row: u64, literal: Shape, nodes: [u8], mut st
     mut found: Bits, mut stats: JoinStats) fails { Rejection } {
     stats.probe_decodes += 1
     decode_shape(mut stored, seg, row)?
-    if compare_stored(mut stats, literal, nodes, stored, seg, row, std.Default.default())? {
+    // A supplied geometry has no stored address. Compare the original
+    // runs directly rather than sharing the join's subspan cache.
+    let leaves = leaf_cache(0)
+    if compare_stored(mut stats, literal, nodes, stored, seg, row, std.Default.default(), mut leaves)? {
         if has(found, row) { fail reject("join_postings") }
         mark(mut found, row)?
         stats.matches += 1

@@ -11,17 +11,22 @@ priv fn sample(points: [V]) -> Shape {
 }
 
 priv fn adjacent(a: Shape, b: Shape, d: f64) -> bool {
+    let leaves = leaf_cache(17)
+    leaves.probe.row = 1
+    let reverse = leaf_cache(17)
+    reverse.driver.row = 1
     let stats: JoinStats = std.Default.default()
     let an = local_nodes(a)
     let bn = local_nodes(b)
+    let equal = angular_threshold(d)
     let less = angular_threshold(std.f64.from_bits(d.to_bits() - 1))
     let more = angular_threshold(std.f64.from_bits(d.to_bits() + 1))
-    !compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, less) &&
-        !compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, less) &&
-        compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, angular_threshold(d)) &&
-        compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, angular_threshold(d)) &&
-        compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, more) &&
-        compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, more)
+    !compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, less, mut leaves) &&
+        !compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, less, mut reverse) &&
+        compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, equal, mut leaves) &&
+        compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, equal, mut reverse) &&
+        compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, more, mut leaves) &&
+        compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, more, mut reverse)
 }
 
 test "the angle retains a hemisphere and the last step to pi" {
@@ -102,30 +107,88 @@ test "distance is inclusive at a shared vertex and at the end of a line" {
     }
 }
 
-test "the closest point is inside the closing edge of the last run" {
-    let area = shape()
-    area.geometry.kind = AREA
-    for i in 0..16 { area.geometry.vertices.push(position(i.to_f64(), 0.0)?) }
-    area.geometry.vertices.push(position(0.0, 5.0)?)
-    area.geometry.rings.push(Ring { start: 0, end: 17, shell: true })
-    topology(area.geometry)?
-    prepare(mut area)
-    let a = area.geometry.vertices[16].p
-    let b = area.geometry.vertices[0].p
-    let p = position(-0.125, 2.0)?.p
-    let n = twice_normal(a, b)
-    assert adjacent(sample([p]), area, interior_angle(a, b, p, dot(n, n).sqrt(), unit(n)))
+test "the closest point is inside a closing edge, including a subdivided one" {
+    for count in [5u64, 9, 15, 16, 17, 29] {
+        let area = shape()
+        area.geometry.kind = AREA
+        for i in 0..(count - 1) { area.geometry.vertices.push(position(i.to_f64(), 0.0)?) }
+        area.geometry.vertices.push(position(0.0, 5.0)?)
+        area.geometry.rings.push(Ring { start: 0, end: count, shell: true })
+        topology(area.geometry)?
+        prepare(mut area)
+        let a = area.geometry.vertices[count - 1].p
+        let b = area.geometry.vertices[0].p
+        let p = position(-0.125, 2.0)?.p
+        let n = twice_normal(a, b)
+        assert adjacent(sample([p]), area, interior_angle(a, b, p, dot(n, n).sqrt(), unit(n)))
+    }
 }
 
-test "every distance operand occurs once when no ball can reject" {
+test "one-ulp threshold at every short subspan vertex including line endpoints" {
+    let p = position(0.0, -0.1)?.p
+    for count in 6..19 {
+        for k in 0..count {
+            let points: Vec<V> = []
+            for i in 0..count {
+                let x = (i.to_f64() - k.to_f64()) * 0.25
+                points.push(position(x, x.abs())?.p)
+            }
+            assert adjacent(sample([p]), sample(points.view_of()), point_angle(p, points[k]))
+        }
+    }
+}
+
+test "the terminal vertex of a subdivided line finds an interior on the other" {
+    let horizontal: Vec<V> = []
+    let vertical: Vec<V> = []
+    for i in 0..17 {
+        horizontal.push(position(i.to_f64() - 8.5, 0.0)?.p)
+        vertical.push(position(0.0, 16.25 - i.to_f64())?.p)
+    }
+    let a = horizontal[8]
+    let b = horizontal[9]
+    let p = vertical[16]
+    let n = twice_normal(a, b)
+    let d = interior_angle(a, b, p, dot(n, n).sqrt(), unit(n))
+    assert d < point_angle(p, a) && d < point_angle(p, b)
+    assert adjacent(sample(horizontal.view_of()), sample(vertical.view_of()), d)
+}
+
+test "cached balls require the complete owner and subspan even on collision" {
+    let points: Vec<V> = []
+    for i in 0..17 { points.push(position(i.to_f64(), 0.0)?.p) }
+    let a = sample(points.view_of())
+    let leaves = leaf_cache(1)
+    let stats: RefinementStats = std.Default.default()
+    let first = Span { start: 0, end: 8 }
+    let short = Span { start: 0, end: 4 }
+    let next = Span { start: 4, end: 8 }
+    let x = Address { index: 0, row: 0 }
+    let y = Address { index: 1, row: 0 }
+    let z = Address { index: 1, row: 1 }
+    let f = subspan_ball(a, first, x, mut leaves, mut stats)
+    let again = subspan_ball(a, first, x, mut leaves, mut stats)
+    assert again.radius == f.radius && stats.hits == 1
+    let s = subspan_ball(a, short, x, mut leaves, mut stats)
+    assert s.radius < f.radius
+    let _ = subspan_ball(a, next, x, mut leaves, mut stats)
+    let _ = subspan_ball(a, first, x, mut leaves, mut stats)
+    let _ = subspan_ball(a, first, y, mut leaves, mut stats)
+    let _ = subspan_ball(a, first, z, mut leaves, mut stats)
+    assert stats.hits == 1 && stats.fits == 6 && stats.replacements == 5
+}
+
+test "refinement accounts for every operand when the stored balls cannot reject" {
     let points: Vec<V> = []
     for i in 0..50 { points.push(position(0.01 * i.to_f64(), 1.0)?.p) }
     let a = sample(points.view_of())
     for i in 0..34 { points[i] = position(0.01 * i.to_f64(), 2.0)?.p }
     let b = sample(points.view_of()[0..34])
     let stats: JoinStats = std.Default.default()
+    let leaves = leaf_cache(0)
     let d = angular_threshold(0.001)
-    // Give every node a common cap, forcing every pair to the leaves.
+    // Give the stored nodes a common cap, forcing every pair to the
+    // leaves. The temporary subdivision still fits real caps.
     let bytes = std.bytes.Bytes.new()
     for i in 0..7 {
         bytes.push_u64_le(1.0f64.to_bits())
@@ -133,22 +196,38 @@ test "every distance operand occurs once when no ball can reject" {
         bytes.push_u64_le(0)
         bytes.push_u64_le(0.5f64.to_bits())
     }
-    assert !compare_shapes(mut stats, a, bytes.view_of(), b, bytes.view_of()[0..160], false, d)
+    let open = bytes.view_of()
+    assert !compare_shapes(mut stats, a, open, b, open[0..160], false, d, mut leaves)
     assert stats.edge_pairs == 49 * 33
     assert stats.vertex_pairs == 50 * 34
     assert stats.vertex_arcs == 49 * 34 + 50 * 33
     assert stats.leaf_pairs == 3 * 4 * 3
+    let refined: JoinStats = std.Default.default()
+    let cache = leaf_cache(17)
+    cache.probe.row = 1
+    assert !compare_shapes(mut refined, a, open, b, open[0..160], false, d, mut cache)
+    let work = refined.refinement
+    assert work.fits > 0 && work.rejects > 0
+    assert work.skipped_edge_pairs > 0 && work.skipped_vertex_pairs > 0 && work.skipped_vertex_arcs > 0
+    assert refined.edge_pairs + work.skipped_edge_pairs == stats.edge_pairs
+    assert refined.vertex_pairs + work.skipped_vertex_pairs == stats.vertex_pairs
+    assert refined.vertex_arcs + work.skipped_vertex_arcs == stats.vertex_arcs
+    assert refined.leaf_pairs == stats.leaf_pairs
     let an = local_nodes(a)
     let bn = local_nodes(b)
     let direct: JoinStats = std.Default.default()
     let r = Span { start: 0, end: 49 }
     let s = Span { start: 0, end: 33 }
+    let reverse = leaf_cache(17)
+    reverse.driver.row = 1
+    let x = an.view_of()
+    let y = bn.view_of()
     for angle in [0.0f64, 0.001, 0.017, 0.018, 1.0, PI * 0.5] {
         let limit = angular_threshold(angle)
         let hit = near_vertices(a, r, b, s, limit, mut direct) ||
             near_arcs(a, r, b, s, limit, mut direct) || near_arcs(b, s, a, r, limit, mut direct)
-        assert compare_shapes(mut stats, a, an.view_of(), b, bn.view_of(), false, limit) == hit
-        assert compare_shapes(mut stats, b, bn.view_of(), a, an.view_of(), false, limit) == hit
+        assert compare_shapes(mut refined, a, x, b, y, false, limit, mut cache) == hit
+        assert compare_shapes(mut refined, b, y, a, x, false, limit, mut reverse) == hit
     }
 }
 

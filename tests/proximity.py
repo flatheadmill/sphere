@@ -83,6 +83,8 @@ def segment():
 # contains both the point and the short line. Its west side is nearest.
 equator = line([-5, 0], [5, 0])
 hole = area(box(-8, -8, 16), box(0, -2, 4)[::-1])
+horizontal = line(*[[i - 8.5, 0] for i in range(17)])
+vertical = line(*[[0, 16.25 - i] for i in range(17)])
 cases = [
     (point(-180, 0), point(180, 0), 0),
     (point(12, 90), point(-55, 90), 0),
@@ -108,6 +110,13 @@ cases = [
     (line([-3, 0], [-2, 0]), hole, 0),
     (area(box(-2, 0, 4)), area(box(-1, -3, 2)), 1),
     (area(box(-2, 0, 4)), area(box(-1, -1, 2)), 0),
+    # Nearest vertex at a subspan boundary or line end. The two long
+    # lines need the final vertex against the opposite arc's interior.
+    (point(0, -1), line(*[[i, abs(i)] for i in range(-8, 9)]), 1),
+    (point(1, 0), line(*[[i, 0] for i in range(-13, 1)]), 1),
+    (horizontal, vertical, 0.25),
+    (point(180, 1), line(*[[i if i < 180 else i - 360, 0] for i in range(172, 189)]), 1),
+    (point(-1, 0), area([[i, -2] for i in range(7)] + [[6, 2], [0, 2], [0, -2]]), 1),
 ]
 
 
@@ -178,6 +187,23 @@ with tempfile.TemporaryDirectory() as tmp:
     db("merge")
     db("audit")
     geometry_checks()
+
+    # Disjoint chart boxes; only the distance passes can authorize a
+    # match. Verify actual pruning and cache reuse, not just the total.
+    load("subspans", [horizontal, vertical], earth, 1)
+    for reverse, drive in itertools.product((0, 1), ("left", "right")):
+        sides = dict(left=selector(reverse), right=selector(1 - reverse), drive=drive)
+        miss, hit = db("join", request=[within(x, "deg", **sides) for x in (0.24999, 0.25001)])
+        assert (miss["total"], hit["total"]) == (0, 1)
+        for row in (miss, hit):
+            s = row["stats"]
+            sub = s["refinement"]
+            assert s["edge_pairs"] == 0 and sub["hits"] > 0
+            assert min(sub["skipped_vertex_arcs"], sub["skipped_vertex_pairs"]) > 0
+            assert s["interior_angles"] > 0
+        s = miss["stats"]
+        assert s["vertex_pairs"] + s["refinement"]["skipped_vertex_pairs"] == 17 * 17
+        assert s["vertex_arcs"] + s["refinement"]["skipped_vertex_arcs"] == 2 * 16 * 17
 
     points = [point(x, 0) for x in (0, 1, 90, -90, 180)]
     args = dict(left=selector(0), right=selector(1))
