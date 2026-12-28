@@ -123,10 +123,54 @@ priv fn add_traversal(mut total: Traversal, work: Traversal) {
     total.resident_postings += work.resident_postings
 }
 
+// A join reuses one immutable posting list per probe segment. Only the
+// split offsets are invariant: never cache a driver's spatial decision.
+@derive(Copy, Default)
+priv struct CellCut {
+    segment: u64
+    id: u64
+    first: u64
+    left: u64
+    right: u64
+    last: u64
+}
+
+@derive(Copy, Default, std.Json)
+priv struct CutStats {
+    hits: u64
+    misses: u64
+    replacements: u64
+}
+
 @derive(Default)
 priv struct CellRanges {
     spans: Vec<CellRange>
     work: Traversal
+    segment: u64
+    cuts: Vec<CellCut>
+    cut_stats: CutStats
+}
+
+priv fn cell_cut(cells: [u8], c: Cell, start: u64, end: u64, mut ranges: CellRanges) -> CellCut {
+    let slot: u64 = 0
+    if ranges.cuts.len() > 0 {
+        slot = (c.id ^ ranges.segment) % ranges.cuts.len()
+        let hit = ranges.cuts[slot]
+        // A Hilbert cell id is never zero, so zero denotes an unused slot.
+        if hit.id == c.id && hit.segment == ranges.segment {
+            ranges.cut_stats.hits += 1
+            return hit
+        }
+        ranges.cut_stats.misses += 1
+        if hit.id != 0 { ranges.cut_stats.replacements += 1 }
+    }
+    let left = lower(cells, start, end, c.id)
+    let right = lower(cells, left, end, c.id + 1)
+    let first = lower(cells, start, left, c.id - (c.step >> 1))
+    let last = lower(cells, right, end, c.id + (c.step >> 1))
+    let cut = CellCut { segment: ranges.segment, id: c.id, first, left, right, last }
+    if ranges.cuts.len() > 0 { ranges.cuts[slot] = cut }
+    cut
 }
 
 // Each nonempty range is emitted once. The split excludes the parent
@@ -161,20 +205,19 @@ priv fn visit(seg: CellIndex, q: Probe, c: Cell, start: u64, end: u64, mut range
         return
     }
     // The cell itself falls between the second and third children.
-    let left = lower(seg.cells, start, end, c.id)
-    let right = lower(seg.cells, left, end, c.id + 1)
+    let cut = cell_cut(seg.cells, c, start, end, mut ranges)
+    let left = cut.left
+    let right = cut.right
     if occupied(q, left, right) {
         ranges.work.resident_postings += right - left
         ranges.spans.push(CellRange { start: left, end: right })
     } else {
         ranges.work.pruned_postings += right - left
     }
-    let first = lower(seg.cells, start, left, c.id - (c.step >> 1))
-    let last = lower(seg.cells, right, end, c.id + (c.step >> 1))
-    visit(seg, q, child(c, 0), start, first, mut ranges)
-    visit(seg, q, child(c, 1), first, left, mut ranges)
-    visit(seg, q, child(c, 2), right, last, mut ranges)
-    visit(seg, q, child(c, 3), last, end, mut ranges)
+    visit(seg, q, child(c, 0), start, cut.first, mut ranges)
+    visit(seg, q, child(c, 1), cut.first, left, mut ranges)
+    visit(seg, q, child(c, 2), right, cut.last, mut ranges)
+    visit(seg, q, child(c, 3), cut.last, end, mut ranges)
 }
 
 priv fn cell_ranges(seg: CellIndex, q: Probe, mut ranges: CellRanges) fails { Rejection } {

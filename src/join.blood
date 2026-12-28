@@ -91,6 +91,7 @@ priv struct JoinStats {
     ranges: u64
     pruned_postings: u64
     traversal: Traversal
+    cuts: CutStats
     probe_segments: u64
     witness_comparisons: u64
     unread_span_postings: u64
@@ -360,6 +361,7 @@ priv fn shape_ranges(cells: [u8], postings: [PostingWord], a: Shape, distance: T
     stats.ranges_ns += std.perf.now_ns() - start
     stats.ranges += ranges.spans.len()
     stats.pruned_postings += ranges.work.pruned_postings
+    stats.cuts = ranges.cut_stats
     add_traversal(mut stats.traversal, ranges.work)
 }
 
@@ -390,6 +392,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
         if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
         let cells = if parts[j].sparse.len() != 0 { parts[j].sparse.view_of() }
             else { parts[j].seg.cells }
+        ranges.segment = j
         shape_ranges(cells, parts[j].postings.view_of(), a, plan.distance,
             mut ranges, mut result.stats)?
         entered += 1
@@ -448,6 +451,9 @@ priv fn drive(parts: [JoinSegment], plan: Plan, mut result: JoinResult) fails { 
     let a = shape()
     let cache = probe_cache(result.stats.probe_rows)
     let ranges: CellRanges = std.Default.default()
+    if result.stats.driver_rows >= 16 && result.stats.probe_rows >= 128 {
+        ranges.cuts = Vec.filled(4093, std.Default.default())
+    }
     for i in 0..parts.len {
         for k in 0..parts[i].drivers.words.len() {
             let pending = parts[i].drivers.words[k]

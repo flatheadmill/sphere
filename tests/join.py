@@ -278,6 +278,25 @@ with tempfile.TemporaryDirectory() as tmp:
     sparse, = queries([join(a, b, segment_stats=True)])
     assert sparse["stats"]["scanned_postings"] == 130
     assert sparse["stats"]["copied_postings"] == sparse["stats"]["traversal"]["postings"] == 1
+    assert not any(sparse["stats"]["cuts"].values())
+
+    # Identical cell ids have different offsets in different lists. Change
+    # which segment is sparse in the next request against the same snapshot.
+    directory = Path(tmp) / "splits"
+    tags = ["a"] * 24 + ["b"] * 10 + ["c"] * 478 + ["b"] * 196 + ["c"] * 4
+    xs = [i % 24 - 12 for i in range(len(tags))]
+    load([feature(point(x, 0), dict(group=k)) for x, k in zip(xs, tags)], 512)
+    selections = ["b", "c", "b"]
+    answers = queries([join(a, condition(k), segment_stats=True, limit=512) for k in selections])
+    for k, got in zip(selections, answers):
+        expected = [(i + 1, j + 1) for i in range(24) for j, tag in enumerate(tags)
+                    if tag == k and xs[i] == xs[j]]
+        pairs = [(m["left"]["ordinal"], m["right"]["ordinal"]) for m in got["matches"]]
+        assert pairs == expected and got["total"] == len(pairs)
+        assert got["stats"]["copied_postings"] == (10 if k == "b" else 4)
+        cuts = got["stats"]["cuts"]
+        assert cuts["hits"] > 0 and cuts["misses"] > 0
+        assert 0 <= cuts["replacements"] < cuts["misses"]
 
     # A distinct driver may start at the last successful probe segment.
     # The third driver must then wrap around to the first eligible segment.

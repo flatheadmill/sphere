@@ -737,6 +737,13 @@ smaller list of `copied_postings`. The traversal skips unoccupied ranges
 are `candidates`, then `live_candidates` after deletions, then `eligible`
 after property filtering. These counts include repeated visits.
 
+Joins with at least 16 drivers and 128 probes remember up to 4,093
+cell splits for the duration of a request. Each entry belongs to one
+segment's probe list. Only the four split offsets are reused; each
+driver makes its own distance test. In `stats.cuts`, `hits` counts reused
+splits, `misses` counts computed splits with the cache enabled and
+`replacements` counts misses that displaced a different entry.
+
 Compare `probe_decodes` with `distinct_probes` to see how often a feature
 had to be decoded again. A saved box for intersection or a saved cap for
 positive distance can reject a pair without a decode (`bounds_hits`).
