@@ -744,12 +744,18 @@ driver makes its own distance test. In `stats.cuts`, `hits` counts reused
 splits, `misses` counts computed splits with the cache enabled and
 `replacements` counts misses that displaced a different entry.
 
-Compare `probe_decodes` with `distinct_probes` to see how often a feature
-had to be decoded again. A saved box for intersection or a saved cap for
-positive distance can reject a pair without a decode (`bounds_hits`).
-The `comparisons` count covers pairs that pass those bounds. The root
-balls can still exclude a pair (`root_rejects`). To compare edges, the
-search descends both trees, splitting the side with more edges first.
+The search can reject a pair before a geometry cache lookup (`bounds_hits`).
+For intersection it remembers the probe's box. For positive distance it
+reads the root ball before decoding the geometry, then remembers that
+ball. Points have no stored ball, so their first visit needs a decode.
+`header_rejects` counts the subset of `bounds_hits` settled by a freshly
+read root rather than a saved bound. Consequently `probe_decodes` can
+be smaller than `distinct_probes` even when some probes are decoded again.
+
+After lookup, pairs that pass the anchor cap and box tests count toward
+`comparisons`. The root balls can still exclude a pair (`root_rejects`).
+To compare edges, the search descends both trees, splitting the side
+with more edges first.
 Each pass counts the node pairs visited (`ball_pairs`), the pairs set
 aside as too far apart (`ball_rejects`) and the remaining pairs of runs
 (`leaf_pairs`). These are counts of work, not distinct feature pairs.

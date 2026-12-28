@@ -111,6 +111,9 @@ def queries(requests):
     for request, answer in zip(requests, a):
         stats = answer["stats"]
         work = stats["traversal"]
+        assert stats["header_rejects"] <= stats["bounds_hits"]
+        if request["relation"] == "intersects":
+            assert stats["header_rejects"] == 0
         assert work["pruned_postings"] == stats["pruned_postings"]
         spans = work["resident_postings"] + work["terminal_postings"]
         assert work["postings"] == spans + work["pruned_postings"] + work["geographic_postings"]

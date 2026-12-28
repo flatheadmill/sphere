@@ -238,6 +238,16 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [(m["left"]["ordinal"], m["right"]["ordinal"])
             for m in response["matches"]] == [(1, 2), (1, 3), (2, 3)]
 
+    # The first driver rejects from the stored root, the second from the
+    # saved root. The third needs the actual geometry at the near endpoint.
+    load("root", [point(0, 0), point(0, 0), point(10, 0), line([11, 0], [10, 0])])
+    response, = db("join", request=dict(q, right=selector(3)))
+    stats = response["stats"]
+    assert stats["header_rejects"] == 1 and stats["bounds_hits"] == 2
+    assert stats["probe_decodes"] == 1 and stats["distinct_probes"] == 1
+    assert [(m["left"]["ordinal"], m["right"]["ordinal"])
+            for m in response["matches"]] == [(3, 4)]
+
     for name, config in [("radius", earth), ("combined", dict(earth, text=text))]:
         load(name, points, config, 2)
         db("merge")

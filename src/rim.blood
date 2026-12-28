@@ -218,9 +218,7 @@ priv fn rim_hit(seg: Segment, row: u64, q: Band, active: Active, mut s: Rim, mut
     -> bool fails { Rejection } {
     stats.rim += 1
     let data = item(seg.balls, row)?
-    if data.len < 8 { fail reject("ball_count") }
-    let count = word(data, 0)
-    if count > 0xffffffff { fail reject("ball_count") }
+    let count = stored_leaves(data)?
     let nodes = tree_nodes(data, count)?
     if count != 0 {
         let u = ball(nodes, 0)

@@ -109,8 +109,16 @@ priv fn write_tree(mut out: std.bytes.Bytes, g: Geometry, runs: [Run]) {
     if runs.len > 0 { write_node(mut out, g, runs) }
 }
 
-// Derive the leaf count from the geometry before trusting the item.
-// The count is bounded by the number of vertices, a 32-bit field.
+// Before decoding geometry, bound a stored leaf count by the largest
+// possible vertex count. Still check the full item length in tree_nodes.
+priv fn stored_leaves(data: [u8]) -> u64 fails { Rejection } {
+    if data.len < 8 { fail reject("ball_count") }
+    let count = word(data, 0)
+    if count > 0xffffffff { fail reject("ball_count") }
+    count
+}
+
+// When geometry is available derive leaves independently from its runs.
 priv fn tree_nodes(data: [u8], leaves: u64) -> [u8] from { data } fails { Rejection } {
     let count = if leaves == 0 { 0u64 } else { 2 * leaves - 1 }
     if data.len != 8 + count * BALL_BYTES || word(data, 0) != leaves {

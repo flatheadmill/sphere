@@ -104,6 +104,7 @@ priv struct JoinStats {
     settled_skips: u64
     cache_hits: u64
     bounds_hits: u64
+    header_rejects: u64
     driver_decodes: u64
     probe_decodes: u64
     distinct_probes: u64
@@ -257,23 +258,39 @@ priv fn compare_shapes(mut stats: JoinStats, a: Shape, an: [u8], b: Shape, bn: [
 priv const SLOTS: u64 = 257
 
 // Keep a small bound even after the decoded shape has been evicted.
-// A box only settles intersection. For proximity use the anchor cap.
+// A box only settles intersection. For proximity remember the root
+// ball, so the same separation test can run before a cache lookup.
 @derive(Copy)
 priv enum SavedBound {
     Empty,
     Box { ordinal: u64, axis: u8, bounds: ChartBox },
-    Anchor { ordinal: u64, center: V, extent: f64 },
+    Root { ordinal: u64, ball: Ball },
 }
 
-priv fn excluded(saved: SavedBound, ordinal: u64, a: Shape, distance: Threshold) -> bool {
+priv fn excluded(mut saved: SavedBound, ordinal: u64, a: Shape, root: Ball, distance: Threshold,
+    seg: Segment, row: u64, mut stats: JoinStats) -> bool fails { Rejection } {
     match saved {
-        .Empty => false
-        .Box { ordinal: key, axis, bounds } =>
-            key == ordinal && a.axis == axis && disjoint(a.bounds, bounds)
-        .Anchor { ordinal: key, center, extent } =>
-            key == ordinal && beyond(a.geometry.vertices[0].p, center,
-                a.extent + extent + distance.chord)
+        .Empty => {}
+        .Box { ordinal: key, axis, bounds } => {
+            return key == ordinal && a.axis == axis && disjoint(a.bounds, bounds)
+        }
+        .Root { ordinal: key, ball: b } => {
+            if key == ordinal { return separated(root, b, distance.chord) }
+        }
     }
+    if distance.radians == 0.0 { return false }
+    // Like a rim search, use node zero before opening the geometry.
+    // Points have no stored ball. Survivors follow the normal decode
+    // path and still check the tree against the decoded edge runs.
+    let data = item(seg.balls, row)?
+    let nodes = tree_nodes(data, stored_leaves(data)?)?
+    if nodes.len == 0 { return false }
+    let b = ball(nodes, 0)
+    if !convex(b) { fail reject("ball_cap") }
+    saved = .Root { ordinal, ball: b }
+    if !separated(root, b, distance.chord) { return false }
+    stats.header_rejects += 1
+    true
 }
 
 priv struct ProbeCache {
@@ -328,12 +345,12 @@ priv fn lookup_probe(mut cache: ProbeCache, mut stats: JoinStats, seg: Segment,
 }
 
 priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSegment,
-    a: Shape, an: [u8], at: u64, row: u64, distance: Threshold) -> bool fails { Rejection } {
+    a: Shape, an: [u8], root: Ball, at: u64, row: u64, distance: Threshold) -> bool fails { Rejection } {
     let ordinal = word(part.seg.ordinals, row * 8)
     if ordinal == 0 { fail reject("ordinal") }
     let index = probe_index(part, at)
     let pos = index % cache.bounds.len()
-    if excluded(cache.bounds[pos], ordinal, a, distance) {
+    if excluded(mut cache.bounds[pos], ordinal, a, root, distance, part.seg, row, mut stats)? {
         stats.bounds_hits += 1
         return false
     }
@@ -341,8 +358,8 @@ priv fn compare_probe(mut cache: ProbeCache, mut stats: JoinStats, part: JoinSeg
     let b = cache.shapes[slot]
     if distance.radians == 0.0 {
         cache.bounds[pos] = .Box { ordinal, axis: b.axis, bounds: b.bounds }
-    } else {
-        cache.bounds[pos] = .Anchor { ordinal, center: b.geometry.vertices[0].p, extent: b.extent }
+    } else if b.runs.len() == 0 {
+        cache.bounds[pos] = .Root { ordinal, ball: node_ball(b, [], root_node(0)) }
     }
     compare_stored(mut stats, a, an, b, part.seg, row, distance)?
 }
@@ -380,6 +397,7 @@ priv fn eligible_row(cells: [u8], at: u64, rows: u64, mask: [u8], keep: Bits,
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
     mut cache: ProbeCache, mut ranges: CellRanges, mut result: JoinResult) fails { Rejection } {
     let an = stored_nodes(parts[driver.index].seg, driver.row, a)?
+    let root = node_ball(a, an, root_node(a.runs.len()))
     let before_driver = result.stats.comparisons
     let entered: u64 = 0
     // For a distinct driver the identity of the witness is immaterial.
@@ -418,7 +436,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                     mark(mut result.seen[j], row)?
                     result.stats.distinct_probes += 1
                 }
-                if compare_probe(mut cache, mut result.stats, parts[j], a, an,
+                if compare_probe(mut cache, mut result.stats, parts[j], a, an, root,
                     at, row, plan.distance)? {
                     record_hit(mut result, plan, driver, probe)?
                     if !plan.pairs && !plan.self_join && plan.return_driver {
