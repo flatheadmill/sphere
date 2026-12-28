@@ -726,6 +726,9 @@ same. Do not repeat a side. Omit the list for the usual response.
 The driving side searches the cell index on the other side once per driving
 feature. Set `drive` to `left` (the default) or `right` to compare costs.
 This does not change the roles or order of the results.
+For distinct driving rows in a two-sided join, the next driver starts
+with the last probe segment that supplied a witness and wraps around
+if necessary. Pair output and self joins keep their original order.
 
 Each response includes `stats`. The initial scan of probe postings is
 counted in `scanned_postings`. For sparse selections the search can use a

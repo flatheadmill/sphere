@@ -137,11 +137,14 @@ priv fn visit(seg: CellIndex, q: Probe, c: Cell, start: u64, end: u64, mut range
         ranges.work.pruned_postings += end - start
         return
     }
-    // The quadratic face projection has slope at most 8/3. Normalizing
-    // cannot increase distance on a face. Half the diagonal in ST times
-    // that slope is less than twice the width. An anchor can reach a
-    // further two widths. Descendants have no greater allowance.
-    let bound = q.chord + PAD + c.width * (if seg.scheme == ANCHOR { 4.0 } else { 2.0 })
+    // Normalization contracts the tangent by at least the factor
+    // 1/sqrt(1+u²+v²). On either half of an axis, put t=max(s,1-s).
+    // Then u'²/(1+u²) = 64 t² / (9 + (4 t² - 1)²) <= 4 since
+    // 9 + (4 t² - 1)² - 16 t² = (4 t² - 3)² + 1. Likewise for v.
+    // The diagonal projection followed by normalization is therefore
+    // 2-Lipschitz. Half a cell diagonal costs at most sqrt(2) widths.
+    // An anchor can reach another two widths, descendants no further.
+    let bound = q.chord + PAD + c.width * (if seg.scheme == ANCHOR { 3.42 } else { 1.42 })
     let delta = sub(q.center, direction(c.id >> 61, c.s, c.t))
     let d2 = dot(delta, delta)
     if bound < 2.0 && d2 > bound * bound {
@@ -150,7 +153,7 @@ priv fn visit(seg: CellIndex, q: Probe, c: Cell, start: u64, end: u64, mut range
     }
     // If the whole cell lies in the cap there is nothing to prune
     // below it. Copy candidates only. Every survivor is still refined.
-    let inner = q.chord - 2.0 * c.width - PAD
+    let inner = q.chord - 1.42 * c.width - PAD
     if c.step == 1 || end - start <= 4 || q.chord >= 2.0 ||
         (inner > 0.0 && d2 <= inner * inner) {
         ranges.work.terminal_postings += end - start

@@ -153,6 +153,7 @@ priv struct ProbeStats {
 priv struct JoinResult {
     stats: JoinStats
     segments: Vec<ProbeStats>
+    first_probe: u64
     total: u64
     best: std.BinaryHeap<Pair>
     rows: Vec<Bits>
@@ -379,7 +380,12 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
     let an = stored_nodes(parts[driver.index].seg, driver.row, a)?
     let before_driver = result.stats.comparisons
     let entered: u64 = 0
-    for j in 0..parts.len {
+    // For a distinct driver the identity of the witness is immaterial.
+    // Try the last successful segment first. Leave all other plans in
+    // inventory order, especially self joins with their ordering tests.
+    for offset in 0..parts.len {
+        let j = result.first_probe + offset
+        if j >= parts.len { j -= parts.len }
         if parts[j].probe_count == 0 { continue }
         if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
         let cells = if parts[j].sparse.len() != 0 { parts[j].sparse.view_of() }
@@ -421,6 +427,7 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                         result.stats.unread_later_postings += emitted - (result.stats.candidates - prior) - tail
                         result.stats.skipped_probe_segments += result.stats.probe_segments - entered
                         result.stats.witness_comparisons += result.stats.comparisons - before_driver
+                        result.first_probe = j
                         stop = true
                         break
                     }
@@ -569,7 +576,8 @@ priv fn spatial_join(pinned: QuerySnapshot, request: std.json.DocNode)
     let selected_right = std.perf.now_ns()
     let parts: Vec<JoinSegment> = []
     let result = JoinResult {
-        stats: std.Default.default(), segments: [], total: 0, best: std.BinaryHeap.new(), rows: [], seen: [],
+        stats: std.Default.default(), segments: [], first_probe: 0, total: 0,
+        best: std.BinaryHeap.new(), rows: [], seen: [],
         left: move l.stats, right: move r.stats
     }
     result.stats.left_ns = selected_left - started

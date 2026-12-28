@@ -279,6 +279,17 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sparse["stats"]["scanned_postings"] == 130
     assert sparse["stats"]["copied_postings"] == sparse["stats"]["traversal"]["postings"] == 1
 
+    # A distinct driver may start at the last successful probe segment.
+    # The third driver must then wrap around to the first eligible segment.
+    directory = Path(tmp) / "previous"
+    load([feature(point(x, 0), dict(group=k)) for x, k in
+          [(0, "a"), (0, "a"), (30, "a"), (30, "b"), (0, "b"), (0, "b")]], 2)
+    rows, = queries([join(a, b, result="left", segment_stats=True)])
+    assert [m["ordinal"] for m in rows["matches"]] == [1, 2, 3]
+    assert [p["traversal"]["searches"] for p in rows["segments"]] == [0, 2, 3]
+    assert rows["stats"]["skipped_probe_segments"] == 1
+    roles(a, b, [(1, 5), (1, 6), (2, 5), (2, 6), (3, 4)])
+
     # In a self join a row with a partner must still be available to
     # another row. Here the middle line is the only partner of either point.
     directory = Path(tmp) / "chain"
