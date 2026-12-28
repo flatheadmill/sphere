@@ -99,17 +99,42 @@ priv fn occupied(q: Probe, start: u64, end: u64) -> bool {
     rest.trailing_zeros() < end - start
 }
 
+// Each search partitions the effective posting list, not the segment's
+// physical rows. Count whole spans here, before a first match can stop
+// their consumer partway through a span.
+@derive(Copy, Default, std.Json)
+priv struct Traversal {
+    searches: u64
+    cells: u64
+    postings: u64
+    pruned_postings: u64
+    geographic_postings: u64
+    terminal_postings: u64
+    resident_postings: u64
+}
+
+priv fn add_traversal(mut total: Traversal, work: Traversal) {
+    total.searches += work.searches
+    total.cells += work.cells
+    total.postings += work.postings
+    total.pruned_postings += work.pruned_postings
+    total.geographic_postings += work.geographic_postings
+    total.terminal_postings += work.terminal_postings
+    total.resident_postings += work.resident_postings
+}
+
 @derive(Default)
 priv struct CellRanges {
     spans: Vec<CellRange>
-    pruned: u64
+    work: Traversal
 }
 
 // Each nonempty range is emitted once. The split excludes the parent
 // postings from all four child ranges.
 priv fn visit(seg: CellIndex, q: Probe, c: Cell, start: u64, end: u64, mut ranges: CellRanges) {
+    ranges.work.cells += 1
     if !occupied(q, start, end) {
-        ranges.pruned += end - start
+        ranges.work.pruned_postings += end - start
         return
     }
     // The quadratic face projection has slope at most 8/3. Normalizing
@@ -119,12 +144,16 @@ priv fn visit(seg: CellIndex, q: Probe, c: Cell, start: u64, end: u64, mut range
     let bound = q.chord + PAD + c.width * (if seg.scheme == ANCHOR { 4.0 } else { 2.0 })
     let delta = sub(q.center, direction(c.id >> 61, c.s, c.t))
     let d2 = dot(delta, delta)
-    if bound < 2.0 && d2 > bound * bound { return }
+    if bound < 2.0 && d2 > bound * bound {
+        ranges.work.geographic_postings += end - start
+        return
+    }
     // If the whole cell lies in the cap there is nothing to prune
     // below it. Copy candidates only. Every survivor is still refined.
     let inner = q.chord - 2.0 * c.width - PAD
     if c.step == 1 || end - start <= 4 || q.chord >= 2.0 ||
         (inner > 0.0 && d2 <= inner * inner) {
+        ranges.work.terminal_postings += end - start
         ranges.spans.push(CellRange { start, end })
         return
     }
@@ -132,9 +161,10 @@ priv fn visit(seg: CellIndex, q: Probe, c: Cell, start: u64, end: u64, mut range
     let left = lower(seg.cells, start, end, c.id)
     let right = lower(seg.cells, left, end, c.id + 1)
     if occupied(q, left, right) {
+        ranges.work.resident_postings += right - left
         ranges.spans.push(CellRange { start: left, end: right })
     } else {
-        ranges.pruned += right - left
+        ranges.work.pruned_postings += right - left
     }
     let first = lower(seg.cells, start, left, c.id - (c.step >> 1))
     let last = lower(seg.cells, right, end, c.id + (c.step >> 1))
@@ -147,7 +177,9 @@ priv fn visit(seg: CellIndex, q: Probe, c: Cell, start: u64, end: u64, mut range
 priv fn cell_ranges(seg: CellIndex, q: Probe, mut ranges: CellRanges) fails { Rejection } {
     if seg.scheme == 0 { fail reject("no_spatial_index") }
     ranges.spans.clear()
-    ranges.pruned = 0
+    ranges.work = std.Default.default()
+    ranges.work.searches = 1
+    ranges.work.postings = seg.cells.len / 12
     let start: u64 = 0
     for f in 0..6 {
         let end = lower(seg.cells, start, seg.cells.len / 12, (f + 1) << 61)

@@ -766,6 +766,39 @@ Row searches may stop testing a row once it has a partner. Use `total` for
 the size of the requested result. The time `ns` includes selection, search
 and result collection but not opening the directory, final sorting or output.
 
+#### Accounting for join traversal
+
+`stats.probe_segments` counts segments with at least one selected probe.
+`stats.traversal.searches` counts actual visits to those segments by
+drivers. Each visit searches a list of anchor postings, using the smaller
+copied list when present. `cells` counts synthetic cell visits, including
+empty intervals and the six face roots per search.
+
+The following four counts sum to `stats.traversal.postings`, counting the
+list again at each search:
+
+* `pruned_postings`: intervals with no eligible posting. This is also the
+  original `stats.pruned_postings`.
+* `geographic_postings`: intervals excluded by the cell distance bound.
+* `terminal_postings`: spans emitted at a leaf, a small interval, a broad
+  search or a cell wholly inside the cap.
+* `resident_postings`: spans at an internal cell itself, not its children.
+
+The last two are candidate spans, **not** accepted matches. Their combined
+length is `stats.candidates` plus two counts of unread postings. When a
+join of two selections asks for distinct driving rows, the first witness
+can leave the tail of its span (`unread_span_postings`) and subsequent
+spans in that search (`unread_later_postings`) unread. Later nonempty probe
+segments (`skipped_probe_segments`) have no spans yet. In this case
+`witness_comparisons` sums the number of comparisons through the first
+witness over successful drivers only. These four counters are zero for
+pair output, self joins and distinct probe output.
+
+Set `"segment_stats": true` in a join request for a `segments` array in
+inventory order. Each entry gives the segment key, selected probe rows,
+traversal counts, candidates visited and comparisons made. A segment with
+selected probes can have zero searches.
+
 ### Resuming an add
 
 To see progress while the writer is running:

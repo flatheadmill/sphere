@@ -108,6 +108,31 @@ def load(rows, batch):
 def queries(requests):
     a = call("db", directory, "join", request=requests)
     assert len(a) == len(requests)
+    for request, answer in zip(requests, a):
+        stats = answer["stats"]
+        work = stats["traversal"]
+        assert work["pruned_postings"] == stats["pruned_postings"]
+        spans = work["resident_postings"] + work["terminal_postings"]
+        assert work["postings"] == spans + work["pruned_postings"] + work["geographic_postings"]
+        unread = stats["unread_span_postings"] + stats["unread_later_postings"]
+        assert spans == stats["candidates"] + unread
+        assert work["cells"] >= 6 * work["searches"]
+        if "right" in request:
+            assert work["searches"] + stats["skipped_probe_segments"] == (
+                stats["driver_decodes"] * stats["probe_segments"])
+        if "right" in request and request.get("result") == request.get("drive", "left"):
+            assert stats["matches"] <= stats["witness_comparisons"] <= stats["comparisons"]
+        else:
+            assert unread == stats["skipped_probe_segments"] == stats["witness_comparisons"] == 0
+        if request.get("segment_stats"):
+            parts = answer["segments"]
+            assert len({p["segment"] for p in parts}) == len(parts)
+            for key, n in work.items():
+                assert sum(p["traversal"][key] for p in parts) == n
+            for key in ("probe_rows", "candidates", "comparisons"):
+                assert sum(p[key] for p in parts) == stats[key]
+        else:
+            assert "segments" not in answer
     return a
 
 
@@ -222,6 +247,37 @@ with tempfile.TemporaryDirectory() as tmp:
     features += [feature(point(x / 10, 0), dict(group="b")) for x in range(550, 621)]
     load(features, 100)
     roles(a, b, [(1, j) for j in range(2, 43)])
+
+    # The first resident is a witness. Leave another resident in that
+    # span, terminal postings in a later span, and a segment unvisited.
+    # Both the distant eligible cluster and the ineligible cluster occupy
+    # nonempty cells, but only the first can be pruned geographically.
+    directory = Path(tmp) / "accounting"
+    features = [feature(point(0, 0), dict(group="a"))]
+    features += [feature(line([0, 0], [10, 0]), dict(group="b")) for _ in range(2)]
+    features += [feature(point(0, 0), dict(group="b")) for _ in range(6)]
+    features += [feature(point(140, 0), dict(group="b")) for _ in range(10)]
+    features += [feature(point(-90, 0), dict(group="c")) for _ in range(7)]
+    load(features + [feature(point(0, 0), dict(group="b"))], len(features))
+    first, all_pairs = queries([join(a, b, result="left", segment_stats=True),
+                                join(a, b, segment_stats=True)])
+    assert first["total"] == 1 and all_pairs["total"] == 9
+    s = first["stats"]
+    assert s["traversal"]["resident_postings"] == 2
+    assert s["traversal"]["geographic_postings"] == 10
+    assert s["pruned_postings"] >= 7
+    assert s["unread_span_postings"] == s["skipped_probe_segments"] == 1
+    assert s["unread_later_postings"] >= 6
+    assert first["segments"][1]["traversal"]["searches"] == 0
+    assert all_pairs["segments"][1]["traversal"]["searches"] == 1
+    call("db", directory, "join", request=join(a, b, segment_stats=1), ok=False)
+
+    # Copying a sparse selection removes postings before traversal.
+    directory = Path(tmp) / "sparse"
+    load([feature(point(0, 0), dict(group=k)) for k in ["a", "b"] + ["c"] * 128], 200)
+    sparse, = queries([join(a, b, segment_stats=True)])
+    assert sparse["stats"]["scanned_postings"] == 130
+    assert sparse["stats"]["copied_postings"] == sparse["stats"]["traversal"]["postings"] == 1
 
     # In a self join a row with a partner must still be available to
     # another row. Here the middle line is the only partner of either point.

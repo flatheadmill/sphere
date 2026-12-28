@@ -6,6 +6,7 @@ priv struct Plan {
     drive_right: bool
     pairs: bool
     return_driver: bool
+    segment_stats: bool
     feature_left: bool
     feature_right: bool
     limit: u64
@@ -27,6 +28,12 @@ priv fn plan_join(n: std.json.DocNode, model: Option<DistanceModel>) -> Plan fai
     if n.get("drive") is .Some(side) {
         if side.as_str() == .Some("right") { drive_right = true }
         else if side.as_str() != .Some("left") { fail reject("drive") }
+        fields += 1
+    }
+    let segment_stats = false
+    if n.get("segment_stats") is .Some(value) {
+        let .Some(enabled) = value.as_bool() else { fail reject("segment_stats") }
+        segment_stats = enabled
         fields += 1
     }
     let pairs = true
@@ -61,7 +68,7 @@ priv fn plan_join(n: std.json.DocNode, model: Option<DistanceModel>) -> Plan fai
     }
     if n.len() != fields { fail reject("join_member") }
     Plan { self_join, drive_right, pairs, return_driver: drive_right == return_right,
-        feature_left, feature_right, limit, distance }
+        feature_left, feature_right, segment_stats, limit, distance }
 }
 
 priv struct JoinSegment {
@@ -83,6 +90,12 @@ priv struct JoinStats {
     copied_postings: u64
     ranges: u64
     pruned_postings: u64
+    traversal: Traversal
+    probe_segments: u64
+    witness_comparisons: u64
+    unread_span_postings: u64
+    unread_later_postings: u64
+    skipped_probe_segments: u64
     candidates: u64
     live_candidates: u64
     eligible: u64
@@ -128,8 +141,18 @@ priv struct Pair {
     right: Address
 }
 
+@derive(Default, std.Json)
+priv struct ProbeStats {
+    segment: u64
+    probe_rows: u64
+    traversal: Traversal
+    candidates: u64
+    comparisons: u64
+}
+
 priv struct JoinResult {
     stats: JoinStats
+    segments: Vec<ProbeStats>
     total: u64
     best: std.BinaryHeap<Pair>
     rows: Vec<Bits>
@@ -335,7 +358,8 @@ priv fn shape_ranges(cells: [u8], postings: [PostingWord], a: Shape, distance: T
     cell_ranges(CellIndex { cells, scheme: ANCHOR }, cap, mut ranges)?
     stats.ranges_ns += std.perf.now_ns() - start
     stats.ranges += ranges.spans.len()
-    stats.pruned_postings += ranges.pruned
+    stats.pruned_postings += ranges.work.pruned_postings
+    add_traversal(mut stats.traversal, ranges.work)
 }
 
 priv fn eligible_row(cells: [u8], at: u64, rows: u64, mask: [u8], keep: Bits,
@@ -353,6 +377,8 @@ priv fn eligible_row(cells: [u8], at: u64, rows: u64, mask: [u8], keep: Bits,
 priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Shape,
     mut cache: ProbeCache, mut ranges: CellRanges, mut result: JoinResult) fails { Rejection } {
     let an = stored_nodes(parts[driver.index].seg, driver.row, a)?
+    let before_driver = result.stats.comparisons
+    let entered: u64 = 0
     for j in 0..parts.len {
         if parts[j].probe_count == 0 { continue }
         if plan.self_join && j != driver.index && (j < driver.index) != plan.drive_right { continue }
@@ -360,6 +386,10 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
             else { parts[j].seg.cells }
         shape_ranges(cells, parts[j].postings.view_of(), a, plan.distance,
             mut ranges, mut result.stats)?
+        entered += 1
+        let prior = result.stats.candidates
+        let comparisons = result.stats.comparisons
+        let stop = false
         // Anchor postings occur once per row and the ranges are disjoint.
         for r in ranges.spans {
             for at in r.start..r.end {
@@ -382,10 +412,28 @@ priv fn probe_segments(parts: [JoinSegment], plan: Plan, driver: Address, a: Sha
                 if compare_probe(mut cache, mut result.stats, parts[j], a, an,
                     at, row, plan.distance)? {
                     record_hit(mut result, plan, driver, probe)?
-                    if !plan.pairs && !plan.self_join && plan.return_driver { return }
+                    if !plan.pairs && !plan.self_join && plan.return_driver {
+                        // All spans for this segment already exist; later
+                        // segments have not even synthesized their ranges.
+                        let emitted = ranges.work.terminal_postings + ranges.work.resident_postings
+                        let tail = r.end - at - 1
+                        result.stats.unread_span_postings += tail
+                        result.stats.unread_later_postings += emitted - (result.stats.candidates - prior) - tail
+                        result.stats.skipped_probe_segments += result.stats.probe_segments - entered
+                        result.stats.witness_comparisons += result.stats.comparisons - before_driver
+                        stop = true
+                        break
+                    }
                 }
             }
+            if stop { break }
         }
+        if plan.segment_stats {
+            add_traversal(mut result.segments[j].traversal, ranges.work)
+            result.segments[j].candidates += result.stats.candidates - prior
+            result.segments[j].comparisons += result.stats.comparisons - comparisons
+        }
+        if stop { return }
     }
 }
 
@@ -458,6 +506,10 @@ priv fn write_join(inv: Inventory, parts: [JoinSegment], plan: Plan, move result
         }
     }
     out.push_byte(']')
+    if plan.segment_stats {
+        out.push_str(",\"segments\":")
+        out.push_str(std.json.encode(result.segments))
+    }
     write_selection_stats(mut out, result.left, "left_")
     write_selection_stats(mut out, result.right, "right_")
     out.push_str("}\n")
@@ -517,7 +569,7 @@ priv fn spatial_join(pinned: QuerySnapshot, request: std.json.DocNode)
     let selected_right = std.perf.now_ns()
     let parts: Vec<JoinSegment> = []
     let result = JoinResult {
-        stats: std.Default.default(), total: 0, best: std.BinaryHeap.new(), rows: [], seen: [],
+        stats: std.Default.default(), segments: [], total: 0, best: std.BinaryHeap.new(), rows: [], seen: [],
         left: move l.stats, right: move r.stats
     }
     result.stats.left_ns = selected_left - started
@@ -536,6 +588,13 @@ priv fn spatial_join(pinned: QuerySnapshot, request: std.json.DocNode)
         result.stats.driver_rows += count_rows(left)
         let probe_count = count_rows(right)
         result.stats.probe_rows += probe_count
+        if probe_count > 0 { result.stats.probe_segments += 1 }
+        if plan.segment_stats {
+            let detail: ProbeStats = std.Default.default()
+            detail.segment = inv.entries[i].file.key
+            detail.probe_rows = probe_count
+            result.segments.push(move detail)
+        }
         if !plan.pairs { result.rows.push(bits(seg.rows)) }
         result.seen.push(bits(seg.rows))
         parts.push(JoinSegment {
