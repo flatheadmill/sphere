@@ -258,8 +258,8 @@ priv fn compare_shapes(mut stats: JoinStats, a: Shape, an: [u8], b: Shape, bn: [
 priv const SLOTS: u64 = 257
 
 // Keep a small bound even after the decoded shape has been evicted.
-// A box only settles intersection. For proximity remember the root
-// ball, so the same separation test can run before a cache lookup.
+// Use a root until a contact probe has a decoded chart box. For
+// positive distances the box cannot settle the pair; retain the root.
 @derive(Copy)
 priv enum SavedBound {
     Empty,
@@ -272,13 +272,12 @@ priv fn excluded(mut saved: SavedBound, ordinal: u64, a: Shape, root: Ball, dist
     match saved {
         .Empty => {}
         .Box { ordinal: key, axis, bounds } => {
-            return key == ordinal && a.axis == axis && disjoint(a.bounds, bounds)
+            if key == ordinal { return a.axis == axis && disjoint(a.bounds, bounds) }
         }
         .Root { ordinal: key, ball: b } => {
             if key == ordinal { return separated(root, b, distance.chord) }
         }
     }
-    if distance.radians == 0.0 { return false }
     // Like a rim search, use node zero before opening the geometry.
     // Points have no stored ball. Survivors follow the normal decode
     // path and still check the tree against the decoded edge runs.

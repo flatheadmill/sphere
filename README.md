@@ -745,9 +745,10 @@ splits, `misses` counts computed splits with the cache enabled and
 `replacements` counts misses that displaced a different entry.
 
 The search can reject a pair before a geometry cache lookup (`bounds_hits`).
-For intersection it remembers the probe's box. For positive distance it
-reads the root ball before decoding the geometry, then remembers that
-ball. Points have no stored ball, so their first visit needs a decode.
+It reads the root ball before decoding the geometry, even at distance
+zero. For intersection it replaces the saved ball with the probe's box
+after decoding. For positive distances it keeps the ball instead.
+Points have no stored ball, so their first visit needs a decode.
 `header_rejects` counts the subset of `bounds_hits` settled by a freshly
 read root rather than a saved bound. Consequently `probe_decodes` can
 be smaller than `distinct_probes` even when some probes are decoded again.

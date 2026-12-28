@@ -112,8 +112,6 @@ def queries(requests):
         stats = answer["stats"]
         work = stats["traversal"]
         assert stats["header_rejects"] <= stats["bounds_hits"]
-        if request["relation"] == "intersects":
-            assert stats["header_rejects"] == 0
         assert work["pruned_postings"] == stats["pruned_postings"]
         spans = work["resident_postings"] + work["terminal_postings"]
         assert work["postings"] == spans + work["pruned_postings"] + work["geographic_postings"]
@@ -241,6 +239,26 @@ with tempfile.TemporaryDirectory() as tmp:
     response, = queries([join(a, b)])
     assert response["stats"]["bounds_hits"] > 0
     assert response["stats"]["probe_decodes"] == 131
+    assert response["stats"]["header_rejects"] == 0
+
+    # A cold root excludes the first point and its saved copy excludes
+    # the second. The same polygon contains the third point and touches
+    # the fourth. The last point lies just outside the decoded box.
+    directory = Path(tmp) / "contact-root"
+    features = [feature(point(x, y), dict(group="a")) for x, y in
+                [(0, 0), (0, 0), (11, 1), (10, 0), (9.99, 1)]]
+    features += [feature(area([square(10, 0, 2)]), dict(group="b"))]
+    load(features, 5)
+    for drive in ("left", "right"):
+        q = join(a, b, drive=drive)
+        zero = dict(q, relation="within", distance=dict(value=0, unit="deg"))
+        for got in queries([q, zero]):
+            assert [(m["left"]["ordinal"], m["right"]["ordinal"])
+                    for m in got["matches"]] == [(3, 6), (4, 6)]
+            s = got["stats"]
+            assert s["header_rejects"] == int(drive == "left")
+            if drive == "left":
+                assert s["probe_decodes"] == 1 and s["bounds_hits"] == 3
 
     # A line spanning 59 degrees needs the full chord at its far end.
     # Give the traversal enough postings to subdivide the face.
